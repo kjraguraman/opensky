@@ -1,8 +1,18 @@
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
 const { EventEmitter } = require("node:events");
-const { local, validate, tool, programs } = require("../app/commands");
-const { openWindowsApp } = require("../app/windows-apps");
+const {
+  local,
+  validate,
+  tool,
+  modelTool,
+  programs,
+} = require("../app/commands");
+const {
+  openWindowsApp,
+  findWindowsApp,
+  openInstalledWindowsApp,
+} = require("../app/windows-apps");
 
 test("only Windows advertises and accepts these installed apps", () => {
   const names =
@@ -258,5 +268,198 @@ test(
       }),
       /was not found/,
     );
+  },
+);
+
+const sampleRoot = "C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs";
+const sampleShortcuts = [
+  {
+    name: "Antigravity",
+    file: sampleRoot + "\\Antigravity.lnk",
+    root: sampleRoot,
+    kind: "shortcut",
+  },
+  {
+    name: "Antigravity IDE",
+    file: sampleRoot + "\\Antigravity IDE.lnk",
+    root: sampleRoot,
+    kind: "shortcut",
+  },
+  {
+    name: "Uninstall Telegram",
+    file: sampleRoot + "\\Uninstall Telegram.lnk",
+    root: sampleRoot,
+    kind: "shortcut",
+  },
+  {
+    name: "Telegram",
+    file: sampleRoot + "\\Telegram.lnk",
+    root: sampleRoot,
+    kind: "shortcut",
+  },
+  {
+    name: "PyCharm 2025.3.1",
+    file: sampleRoot + "\\PyCharm 2025.3.1.lnk",
+    root: sampleRoot,
+    kind: "shortcut",
+  },
+  {
+    name: "VLC media player",
+    file: sampleRoot + "\\VLC media player.lnk",
+    root: sampleRoot,
+    kind: "shortcut",
+  },
+  {
+    name: "VLC media player skinned",
+    file: sampleRoot + "\\VLC media player skinned.lnk",
+    root: sampleRoot,
+    kind: "shortcut",
+  },
+  {
+    name: "Python 3.10 (64-bit)",
+    file: sampleRoot + "\\Python 3.10.lnk",
+    root: sampleRoot,
+    kind: "shortcut",
+  },
+  {
+    name: "Python 3.13 (64-bit)",
+    file: sampleRoot + "\\Python 3.13.lnk",
+    root: sampleRoot,
+    kind: "shortcut",
+  },
+  {
+    name: "App Recovery",
+    file: sampleRoot + "\\App Recovery.lnk",
+    root: sampleRoot,
+    kind: "shortcut",
+  },
+];
+
+test("installed Start Menu matching handles punctuation, versions and junk filtering", () => {
+  const opts = { entries: sampleShortcuts };
+  assert.equal(findWindowsApp("Anti-Gravity", opts)?.name, "Antigravity");
+  assert.equal(findWindowsApp("antigravity", opts)?.name, "Antigravity");
+  assert.equal(
+    findWindowsApp("antigravity ide", opts)?.name,
+    "Antigravity IDE",
+  );
+  assert.equal(findWindowsApp("telegram", opts)?.name, "Telegram");
+  assert.equal(findWindowsApp("pycharm", opts)?.name, "PyCharm 2025.3.1");
+  assert.equal(findWindowsApp("vlc", opts)?.name, "VLC media player");
+  // Generic words never match by prefix.
+  assert.equal(findWindowsApp("app", opts), null);
+  assert.equal(findWindowsApp("the app", opts), null);
+  // Leading articles and trailing "app"/"application" still resolve.
+  assert.equal(
+    findWindowsApp("the Anti-Gravity app", opts)?.name,
+    "Antigravity",
+  );
+  assert.equal(findWindowsApp("Telegram application", opts)?.name, "Telegram");
+  // Ambiguous prefix returns null instead of guessing.
+  assert.equal(findWindowsApp("python", opts), null);
+  // Unsafe or missing queries return null.
+  for (const bad of [
+    "",
+    "YouTube",
+    "C:\\foo.exe",
+    "../bad",
+    "word /m",
+    "__proto__",
+    "foo:bar",
+  ])
+    assert.equal(findWindowsApp(bad, opts), null, bad);
+});
+
+test("openInstalledWindowsApp launches verified Start Menu shortcuts only", async () => {
+  let opened;
+  await openInstalledWindowsApp("anti-gravity", {
+    find: (q) => findWindowsApp(q, { entries: sampleShortcuts }),
+    exists: (f) => f === sampleRoot + "\\Antigravity.lnk",
+    openPath: async (f) => {
+      opened = f;
+      return "";
+    },
+  });
+  assert.equal(opened, sampleRoot + "\\Antigravity.lnk");
+
+  await assert.rejects(
+    openInstalledWindowsApp("escape", {
+      find: () => ({
+        name: "Escape",
+        file: "C:\\Other\\Escape.lnk",
+        root: sampleRoot,
+        kind: "shortcut",
+      }),
+      exists: () => true,
+      openPath: assert.fail,
+    }),
+    /was not found in the Start Menu/,
+  );
+
+  await assert.rejects(
+    openInstalledWindowsApp("badext", {
+      find: () => ({
+        name: "Bad",
+        file: sampleRoot + "\\bad.exe",
+        root: sampleRoot,
+        kind: "shortcut",
+      }),
+      exists: () => true,
+      openPath: assert.fail,
+    }),
+    /was not found in the Start Menu/,
+  );
+});
+
+test("openInstalledWindowsApp launches validated packaged apps via Explorer", async () => {
+  const explorer = "C:\\Windows\\explorer.exe";
+  const id = "Claude_pzs8sxrjxfjjc!Claude";
+  await openInstalledWindowsApp("claude", {
+    env,
+    find: () => ({ name: "Claude", id, kind: "packaged" }),
+    exists: (f) => f === explorer,
+    run: launch(explorer, ["shell:AppsFolder\\" + id]),
+  });
+
+  await assert.rejects(
+    openInstalledWindowsApp("claude", {
+      env,
+      find: () => ({
+        name: "Claude",
+        id: "bad!id with spaces",
+        kind: "packaged",
+      }),
+      exists: () => true,
+      run: assert.fail,
+    }),
+    /Unsupported app/,
+  );
+});
+
+test(
+  "local and validate accept installed Start Menu apps on Windows",
+  { skip: process.platform !== "win32" },
+  () => {
+    const found = findWindowsApp("anti-gravity");
+    if (!found) return;
+    assert.deepEqual(local("open anti-gravity", "en", "win32"), {
+      action: "open",
+      text: found.name,
+    });
+    assert.deepEqual(validate([{ action: "open", text: "Anti-Gravity" }]), [
+      { action: "open", text: found.name },
+    ]);
+    assert.throws(
+      () => validate([{ action: "open", text: "YouTube" }]),
+      /Unsupported app/,
+    );
+    const schema = modelTool({});
+    assert.match(
+      schema.parameters.properties.steps.items.properties.text.description,
+      /installed Windows Start Menu or Microsoft Store app name/,
+    );
+    const { instructions } = require("../app/realtime");
+    assert.doesNotMatch(instructions, /It cannot search/);
+    assert.match(instructions, /Start Menu or Microsoft Store app name/);
   },
 );

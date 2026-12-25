@@ -54,7 +54,12 @@ const {
   whisperLanguage,
 } = require("./languages");
 const { LocalCommands, folders, programs, validate } = require("./commands");
-const { windowsApps, openWindowsApp } = require("./windows-apps");
+const {
+  windowsApps,
+  openWindowsApp,
+  openInstalledWindowsApp,
+  loadPackagedApps,
+} = require("./windows-apps");
 const Live = require("./realtime");
 const { Gemini } = require("./gemini");
 const LocalVision = require("./local-vision");
@@ -2269,8 +2274,13 @@ async function openProgram(name) {
     await driver.launch(name);
     return;
   }
-  if (process.platform === "win32" && windowsApps.includes(name))
-    return openWindowsApp(name);
+  if (process.platform === "win32") {
+    if (windowsApps.includes(name)) return openWindowsApp(name);
+    if (!Object.hasOwn(programs, name))
+      return openInstalledWindowsApp(name, {
+        openPath: (file) => shell.openPath(file),
+      });
+  }
   const target = programs[name][mac ? 0 : 1];
   if (mac) {
     await promisify(execFile)("/usr/bin/open", ["-a", target]);
@@ -4134,6 +4144,7 @@ else
   app.whenReady().then(() => {
     startedAtLogin = login.launchedAtLogin();
     if (!waylandOnly) login.repair();
+    if (windows) loadPackagedApps().catch(() => {});
     const systemLanguages = app.getPreferredSystemLanguages();
     locale = language(systemLanguages[0] || app.getLocale());
     expectLanguages(systemLanguages);

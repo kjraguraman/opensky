@@ -1,6 +1,6 @@
 const { quickCommand, withoutTrailingPunctuation } = require("./languages");
 const { shortcut } = require("./shortcuts");
-const { windowsApps } = require("./windows-apps");
+const { windowsApps, findWindowsApp } = require("./windows-apps");
 const folders = ["desktop", "downloads", "documents", "pictures", "videos"];
 const programs = {
   calendar: ["Calendar", "outlookcal:"],
@@ -183,7 +183,9 @@ function local(input, language, platform = process.platform) {
   const text = spoken(input);
   // "Open up Safari", "open the calculator app" and "open my pictures folder".
   const open =
-    /^open (?:up )?(?:(?:my|the) )?([a-z ]+?)(?: (app|folder))?$/.exec(text);
+    /^open (?:up )?(?:(?:my|the) )?([a-z0-9][a-z0-9 ._-]*?)(?: (app|folder))?$/.exec(
+      text,
+    );
   if (open) {
     const name = appName(open[1]);
     const kind = open[2];
@@ -194,6 +196,10 @@ function local(input, language, platform = process.platform) {
           (platform === "win32" && windowsApps.includes(name))))
     )
       return { action: "open", text: name };
+    if (kind !== "folder" && platform === "win32") {
+      const installed = findWindowsApp(open[1]);
+      if (installed) return { action: "open", text: installed.name };
+    }
   }
   const step = shortcut(text, platform);
   if (step) return step;
@@ -427,11 +433,22 @@ function modelSteps(steps, client, binding) {
 }
 function modelTool(client, zoomInstructions = "") {
   const refs = supportsReferences(client);
-  if (!refs && !zoomInstructions) return tool;
+  const winApps = process.platform === "win32";
+  if (!refs && !zoomInstructions && !winApps) return tool;
   const { steps } = tool.parameters.properties;
-  const { action } = steps.items.properties;
+  const { action, text } = steps.items.properties;
   const properties = {
     ...steps.items.properties,
+    ...(winApps
+      ? {
+          text: {
+            ...text,
+            description:
+              text.description +
+              ", or any installed Windows Start Menu or Microsoft Store app name",
+          },
+        }
+      : {}),
     action: { ...action, enum: [...action.enum] },
   };
   if (zoomInstructions) properties.action.enum.push("zoom");
@@ -475,9 +492,13 @@ function validate(steps) {
       );
     if (a === "open") {
       const name = appName(s.text);
-      if (!appNames.includes(name))
-        throw new UnsupportedCommand("Unsupported app", openHint);
-      s.text = name;
+      if (appNames.includes(name)) s.text = name;
+      else if (process.platform === "win32") {
+        const installed = findWindowsApp(s.text);
+        if (!installed)
+          throw new UnsupportedCommand("Unsupported app", openHint);
+        s.text = installed.name;
+      } else throw new UnsupportedCommand("Unsupported app", openHint);
     }
     if (a === "press") {
       s.text = normalizeShortcut(s.text);
