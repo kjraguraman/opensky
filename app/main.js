@@ -2734,9 +2734,9 @@ async function execute(steps, localOnly, resolveStep, checkCapture, progress) {
       checkCapture?.();
     };
     // It arrives while the target is checked, and before any question.
-    const p =
+    let p =
       s.x != null && (a === "move" || pointerInput) && gridPoint(bounds, s);
-    const shown = ownPointer && p ? showPointer(s, p, bounds) : null;
+    let shown = ownPointer && p ? showPointer(s, p, bounds) : null;
     const before = localOnly
       ? {}
       : await guard.before(s, check, {
@@ -2744,6 +2744,11 @@ async function execute(steps, localOnly, resolveStep, checkCapture, progress) {
           background,
         });
     if (token !== epoch) throw Error("Cancelled");
+    if (before.point) {
+      s = { ...s, ...before.point };
+      p = gridPoint(bounds, s);
+      if (ownPointer) shown = showPointer(s, p, bounds);
+    }
     if (windowOnly.active && a === "click" && !before.pressed)
       throw Error(unsupported);
     if (background && !before.pressed) throw Error(needsFocus);

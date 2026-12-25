@@ -2,7 +2,13 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const { validate } = require("../app/commands");
 const { Guard, needsReview } = require("../app/controls/guard");
-const { controlMap, hints, hit, cleanName } = require("../app/controls/map");
+const {
+  controlMap,
+  hints,
+  hit,
+  nearestHit,
+  cleanName,
+} = require("../app/controls/map");
 const { Access } = require("../app/controls/platform");
 const {
   saveConfig,
@@ -1156,4 +1162,74 @@ test("open aliases resolve to listed programs and still run without review", () 
     const [step] = validate([{ action: "open", text }]);
     assert.equal(needsReview(step), false, text);
   }
+});
+
+test("nearestHit snaps an unambiguous near-miss within the margin and refuses ties or distant clicks", () => {
+  const list = controlMap(view(button), bounds);
+  // Exact hit stays unchanged.
+  assert.equal(nearestHit(list, 500, 500, bounds)?.target.control, button);
+  // Button spans x=550..650 (541.67 is right edge in 0-1000). 5px right = 655px => x = 545.83.
+  assert.equal(nearestHit(list, 546, 500, bounds)?.target.control, button);
+  // 12px right = 662px => x = 551.67 (outside 8px margin) does not snap.
+  assert.equal(nearestHit(list, 552, 500, bounds), null);
+
+  // Two adjacent buttons 4px apart: button A (550..650), button B (654..754).
+  const rightBtn = { ...button, id: "right-id", name: "Cancel", x: 654 };
+  const pair = controlMap(view(button, rightBtn), bounds);
+  // Click in the middle of the 4px gap (px=652 => x=543.33): ambiguous tie -> null.
+  assert.equal(nearestHit(pair, 543.3, 500, bounds), null);
+
+  // Two buttons 14px apart: button A (550..650), button C (664..764).
+  const farBtn = { ...button, id: "far-id", name: "Cancel", x: 664 };
+  const spaced = controlMap(view(button, farBtn), bounds);
+  // Click 2px right of A (px=652 => x=543.33, 12px from C): unambiguous -> snaps to A.
+  assert.equal(nearestHit(spaced, 543.3, 500, bounds)?.target.control, button);
+
+  // Overlapping identical buttons at the click point remain ambiguous -> null.
+  assert.equal(nearestHit([...list, ...list], 500, 500, bounds), null);
+});
+
+test("guard.before snaps a near-miss coordinate click onto the control while keeping approval rules", async () => {
+  // Near-miss 5px outside the right edge of Search button (x=546 on 1200px width).
+  const nearClick = { action: "click", x: 546, y: 500, effect: "none" };
+  const { guard, events } = setup();
+  await guard.observe("before");
+  const pressed = await guard.before(nearClick, noop);
+  assert.equal(pressed.pressed, true);
+  assert.deepEqual(pressed.point, { x: 500, y: 500 });
+  assert.deepEqual(events, ["ask", "press"]);
+
+  // For a non-button control (e.g. a link), guard returns the snapped center point for pointer click.
+  const link = { ...button, id: "link-id", role: "link", name: "Details" };
+  const linkSetup = setup({ snapshot: () => view(link) });
+  await linkSetup.guard.observe("before");
+  const linkBefore = await linkSetup.guard.before(nearClick, noop);
+  assert.equal(linkBefore.pressed, undefined);
+  assert.deepEqual(linkBefore.point, { x: 500, y: 500 });
+  assert.equal(linkBefore.target.control.id, "link-id");
+
+  // Safety preserved: a near-miss on a "Delete" button still triggers approval and stops if denied.
+  const danger = { ...button, id: "del-id", name: "Delete" };
+  const proposals = [];
+  const delSetup = setup({
+    snapshot: () => view(danger),
+    allow: (p) => {
+      proposals.push(p);
+      return false;
+    },
+  });
+  await delSetup.guard.observe("before");
+  await assert.rejects(delSetup.guard.before(nearClick, noop), /cancelled/);
+  assert.equal(proposals.length, 1);
+  assert.equal(proposals[0].kind, "delete");
+  assert.equal(proposals[0].item.name, "Delete");
+
+  // A distant click (12px away) does not snap.
+  const farClick = { action: "click", x: 552, y: 500, effect: "none" };
+  const farSetup = setup();
+  await farSetup.guard.observe("before");
+  const farBefore = await farSetup.guard.before(farClick, noop);
+  assert.equal(farBefore.pressed, undefined);
+  assert.equal(farBefore.point, undefined);
+  assert.equal(farBefore.target, undefined);
 });
