@@ -323,6 +323,11 @@ test("navigation, selection and formatting send chords supported by each platfor
   ]) {
     for (const platform of ["linux", "win32", "darwin"]) {
       const step = local(input, "en", platform);
+      if (input === "open a new tab" && platform === "win32") {
+        assert.deepEqual(step, { action: "new_tab" }, input);
+        validate([step]);
+        continue;
+      }
       assert.deepEqual(
         step,
         { action: "press", text: platform === "darwin" ? mac : other },

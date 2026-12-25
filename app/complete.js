@@ -9,7 +9,12 @@ function complete(text, shortcuts, language) {
   if (["show", "hide"].includes(numberCommand(text, false, language)))
     return true;
   const step = shortcuts.peek(text, language);
-  if (["scroll", "open", "copy_region"].includes(step?.action)) return true;
+  if (
+    ["scroll", "open", "new_tab", "close_tab", "copy_region"].includes(
+      step?.action,
+    )
+  )
+    return true;
   return (
     step?.action === "press" &&
     (navigation(step) || !/^press\b/.test(spoken(text)))

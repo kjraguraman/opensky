@@ -577,7 +577,11 @@ test("a vision-only ChatGPT connection can navigate by voice without a screensho
   assert.deepEqual(events.filter(Array.isArray), [
     [{ action: "scroll", dy: 600 }],
     [{ action: "scroll", dy: 200 }],
-    [{ action: "press", text: "primary+t" }],
+    [
+      process.platform === "win32"
+        ? { action: "new_tab" }
+        : { action: "press", text: "primary+t" },
+    ],
     [{ action: "press", text: "left" }],
     [{ action: "press", text: "right" }],
     [{ action: "press", text: "up" }],

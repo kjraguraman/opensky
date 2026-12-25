@@ -12,6 +12,14 @@ const {
   openWindowsApp,
   findWindowsApp,
   openInstalledWindowsApp,
+  matchRunningWindows,
+  runningAppNames,
+  closeButtonPoint,
+  titleBarButtonPoint,
+  findTitleBarButtonPoint,
+  findCloseControlPoint,
+  waitForWindowStable,
+  closeWindowsApp,
 } = require("../app/windows-apps");
 
 test("only Windows advertises and accepts these installed apps", () => {
@@ -349,12 +357,25 @@ test("installed Start Menu matching handles punctuation, versions and junk filte
   // Generic words never match by prefix.
   assert.equal(findWindowsApp("app", opts), null);
   assert.equal(findWindowsApp("the app", opts), null);
-  // Leading articles and trailing "app"/"application" still resolve.
+  // Leading articles and trailing "app"/"application"/"browser" still resolve.
   assert.equal(
     findWindowsApp("the Anti-Gravity app", opts)?.name,
     "Antigravity",
   );
   assert.equal(findWindowsApp("Telegram application", opts)?.name, "Telegram");
+  assert.equal(
+    findWindowsApp("Brave browser", {
+      entries: [
+        {
+          name: "Brave",
+          file: sampleRoot + "\\Brave.lnk",
+          root: sampleRoot,
+          kind: "shortcut",
+        },
+      ],
+    })?.name,
+    "Brave",
+  );
   // Ambiguous prefix returns null instead of guessing.
   assert.equal(findWindowsApp("python", opts), null);
   // Unsafe or missing queries return null.
@@ -461,5 +482,318 @@ test(
     const { instructions } = require("../app/realtime");
     assert.doesNotMatch(instructions, /It cannot search/);
     assert.match(instructions, /Start Menu or Microsoft Store app name/);
+    assert.match(instructions, /call close first/i);
+    assert.ok(
+      schema.parameters.properties.steps.items.properties.action.enum.includes(
+        "close",
+      ),
+    );
+  },
+);
+
+test("matchRunningWindows and closeWindowsApp handle real apps, WebView2 titles, and protected processes", async () => {
+  const running = [
+    { Id: 101, Name: "Grok Bot", Title: "Grok Bot", Product: "Grok Bot" },
+    { Id: 102, Name: "electron", Title: "Opensky", Product: "Electron" },
+    { Id: 103, Name: "explorer", Title: "", Product: "Microsoft Windows" },
+    {
+      Id: 104,
+      Name: "brave",
+      Title: "New Tab - Brave",
+      Product: "Brave Browser",
+    },
+    {
+      Id: 105,
+      Name: "msedgewebview2",
+      Title: "(2) WhatsApp",
+      Product: "Microsoft Edge WebView2",
+    },
+    {
+      Id: 106,
+      Name: "WhatsApp.Root",
+      Title: "WhatsApp",
+      Product: "WhatsApp.Root",
+    },
+  ];
+
+  assert.deepEqual(
+    matchRunningWindows("grok bot", running).matches.map((p) => p.Id),
+    [101],
+  );
+  assert.deepEqual(
+    matchRunningWindows("grokbot", running).matches.map((p) => p.Id),
+    [101],
+  );
+  assert.deepEqual(
+    matchRunningWindows("brave", running).matches.map((p) => p.Id),
+    [104],
+  );
+  // A browser tab titled "Improving OpenSky - Brave" must NEVER be misclassified as Opensky itself.
+  const withOpenskyTab = [
+    ...running,
+    {
+      Id: 204,
+      Name: "brave",
+      Title: "Improving OpenSky - Brave",
+      Product: "Brave Browser",
+    },
+  ];
+  assert.deepEqual(
+    matchRunningWindows("brave browser", withOpenskyTab).matches.map(
+      (p) => p.Id,
+    ),
+    [104, 204],
+  );
+  assert.equal(
+    matchRunningWindows("brave browser", withOpenskyTab).protected,
+    false,
+  );
+  assert.deepEqual(
+    matchRunningWindows("whatsapp", running).matches.map((p) => p.Id),
+    [106],
+  );
+  assert.equal(matchRunningWindows("opensky", running).protected, true);
+  assert.equal(matchRunningWindows("electron", running).protected, true);
+  assert.equal(matchRunningWindows("explorer", running).protected, true);
+
+  let closedIds = [];
+  const res = await closeWindowsApp("Grok Bot", {
+    list: async () => running,
+    close: async (ids) => {
+      closedIds = ids;
+    },
+  });
+  assert.deepEqual(res, { closed: true, name: "Grok Bot", count: 1 });
+  assert.deepEqual(closedIds, [101]);
+
+  const missing = await closeWindowsApp("Discord", {
+    list: async () => running,
+    close: assert.fail,
+  });
+  assert.deepEqual(missing, { closed: false, reason: "not_running" });
+
+  const blocked = await closeWindowsApp("Opensky", {
+    list: async () => running,
+    close: assert.fail,
+  });
+  assert.deepEqual(blocked, { closed: false, reason: "protected" });
+});
+
+test(
+  "local and validate support close on Windows without breaking close tab/window",
+  { skip: process.platform !== "win32" },
+  () => {
+    // Closing a tab uses visual close_tab on Windows instead of silent Ctrl+W.
+    assert.deepEqual(local("close tab", "en", "win32"), {
+      action: "close_tab",
+    });
+    assert.deepEqual(local("close current tab", "en", "win32"), {
+      action: "close_tab",
+    });
+    assert.deepEqual(local("close first tab", "en", "win32"), {
+      action: "close_tab",
+      text: "first",
+    });
+    assert.deepEqual(local("close tab 2", "en", "win32"), {
+      action: "close_tab",
+      text: "2",
+    });
+    assert.deepEqual(local("close the last tab", "en", "win32"), {
+      action: "close_tab",
+      text: "last",
+    });
+    assert.deepEqual(local("minimize this window", "en", "win32"), {
+      action: "window_action",
+      text: "minimize",
+    });
+    assert.deepEqual(local("maximize window", "en", "win32"), {
+      action: "window_action",
+      text: "maximize",
+    });
+    assert.deepEqual(validate([{ action: "close_tab", effect: "none" }]), [
+      { action: "close_tab", effect: "none" },
+    ]);
+    assert.deepEqual(
+      validate([{ action: "window_action", text: "minimize", effect: "none" }]),
+      [{ action: "window_action", text: "minimize", effect: "none" }],
+    );
+    assert.deepEqual(local("open new tab", "en", "win32"), {
+      action: "new_tab",
+    });
+    assert.deepEqual(local("refresh page", "en", "win32"), {
+      action: "page_action",
+      text: "reload",
+    });
+    assert.deepEqual(validate([{ action: "new_tab", effect: "none" }]), [
+      { action: "new_tab", effect: "none" },
+    ]);
+    assert.deepEqual(
+      validate([{ action: "page_action", text: "back", effect: "none" }]),
+      [{ action: "page_action", text: "back", effect: "none" }],
+    );
+    assert.throws(
+      () =>
+        validate([{ action: "page_action", text: "delete", effect: "none" }]),
+      /Unsupported action/,
+    );
+    assert.throws(
+      () =>
+        validate([{ action: "window_action", text: "kill", effect: "none" }]),
+      /Unsupported action/,
+    );
+    // Generic "close window" is not hijacked as an app name.
+    assert.equal(local("close window", "en", "win32"), undefined);
+    // Pronouns stay for the AI to resolve.
+    assert.equal(local("close it", "en", "win32"), undefined);
+    // Installed apps close directly.
+    assert.equal(local("close grok bot", "en", "win32")?.action, "close");
+    assert.deepEqual(
+      validate([{ action: "close", text: "Grok Bot", effect: "none" }]),
+      [{ action: "close", text: "Grok Bot", effect: "none" }],
+    );
+    assert.throws(
+      () =>
+        validate([{ action: "close", text: "C:\\bad.exe", effect: "none" }]),
+      /Unsupported app/,
+    );
+  },
+);
+
+test("closeButtonPoint scales with Windows DPI and findCloseControlPoint prefers top-right Close", () => {
+  const rect = { left: 100, top: 50, right: 1100, bottom: 750 };
+  assert.deepEqual(closeButtonPoint(rect, 96), { x: 1077, y: 66 });
+  assert.deepEqual(closeButtonPoint(rect, 120), { x: 1071, y: 70 });
+  assert.deepEqual(closeButtonPoint(rect, 144), { x: 1065, y: 74 });
+  assert.deepEqual(titleBarButtonPoint(rect, "maximize", 120), {
+    x: 1014,
+    y: 70,
+  });
+  assert.deepEqual(titleBarButtonPoint(rect, "minimize", 120), {
+    x: 956,
+    y: 70,
+  });
+  assert.equal(titleBarButtonPoint(rect, "unknown", 120), null);
+
+  const controls = [
+    // A "Close" button in the bottom-center of a modal — must be ignored.
+    { role: "button", name: "Close", x: 560, y: 600, width: 80, height: 32 },
+    // The real title-bar Close button at the top-right corner.
+    { role: "button", name: "Close", x: 1044, y: 50, width: 56, height: 38 },
+  ];
+  assert.deepEqual(findCloseControlPoint(controls, rect, 120), {
+    x: 1072,
+    y: 69,
+  });
+  assert.equal(findCloseControlPoint([controls[0]], rect, 120), null);
+});
+
+test("runningAppNames lists clean user apps without protected or WebView2 hosts", () => {
+  const running = [
+    { Id: 1, Name: "Grok Bot", Title: "Grok Bot", Product: "Grok Bot" },
+    { Id: 2, Name: "electron", Title: "Opensky", Product: "Electron" },
+    { Id: 3, Name: "explorer", Title: "", Product: "Microsoft Windows" },
+    { Id: 4, Name: "brave", Title: "New Tab", Product: "Brave Browser" },
+    {
+      Id: 5,
+      Name: "msedgewebview2",
+      Title: "(2) WhatsApp",
+      Product: "Microsoft Edge WebView2",
+    },
+    {
+      Id: 6,
+      Name: "TextInputHost",
+      Title: "Input",
+      Product: "Windows Input Experience",
+    },
+  ];
+  assert.deepEqual(runningAppNames(running), ["Brave Browser", "Grok Bot"]);
+});
+
+test("findTitleBarButtonPoint locates Minimize/Maximize/Restore and waitForWindowStable settles animations", async () => {
+  const rect = { left: 100, top: 50, right: 1100, bottom: 750 };
+  const controls = [
+    { role: "button", name: "Minimize", x: 920, y: 50, width: 56, height: 38 },
+    { role: "button", name: "Maximize", x: 980, y: 50, width: 56, height: 38 },
+    { role: "button", name: "Close", x: 1044, y: 50, width: 56, height: 38 },
+    { role: "button", name: "Minimize", x: 400, y: 500, width: 80, height: 32 },
+  ];
+  assert.deepEqual(findTitleBarButtonPoint(controls, rect, "minimize", 120), {
+    x: 948,
+    y: 69,
+  });
+  assert.deepEqual(findTitleBarButtonPoint(controls, rect, "maximize", 120), {
+    x: 1008,
+    y: 69,
+  });
+  assert.equal(findTitleBarButtonPoint(controls, rect, "restore", 120), null);
+
+  const frames = [
+    null,
+    { left: 10, top: 10, right: 500, bottom: 400 },
+    { left: 50, top: 50, right: 800, bottom: 600 },
+    { left: 100, top: 50, right: 1100, bottom: 750 },
+    { left: 101, top: 50, right: 1100, bottom: 750 },
+    { left: 101, top: 50, right: 1100, bottom: 750 },
+  ];
+  let idx = 0;
+  const settled = await waitForWindowStable(
+    () => frames[idx++] ?? frames.at(-1),
+    {
+      sleep: async () => {},
+    },
+  );
+  assert.deepEqual(settled, { left: 101, top: 50, right: 1100, bottom: 750 });
+  assert.equal(idx, 6);
+});
+
+test(
+  "US and UK minimize/maximize/restore support foreground and named apps without falling through to close",
+  { skip: process.platform !== "win32" },
+  () => {
+    const { local, validate } = require("../app/commands");
+    assert.deepEqual(local("minimize this window", "auto"), {
+      action: "window_action",
+      text: "minimize",
+    });
+    assert.deepEqual(local("minimise window", "auto"), {
+      action: "window_action",
+      text: "minimize",
+    });
+    assert.deepEqual(local("maximise this window", "auto"), {
+      action: "window_action",
+      text: "maximize",
+    });
+    assert.deepEqual(local("restore window", "auto"), {
+      action: "window_action",
+      text: "restore",
+    });
+    assert.deepEqual(local("minimise vscode", "auto"), {
+      action: "window_action",
+      text: "minimize",
+      target: "vscode",
+    });
+    assert.deepEqual(local("minimize vs code", "auto"), {
+      action: "window_action",
+      text: "minimize",
+      target: "vscode",
+    });
+    assert.deepEqual(local("maximise chrome", "auto"), {
+      action: "window_action",
+      text: "maximize",
+      target: "chrome",
+    });
+    assert.equal(local("minimise opensky", "auto"), undefined);
+    assert.equal(local("minimize electron", "auto"), undefined);
+    assert.deepEqual(
+      validate([
+        { action: "window_action", text: "minimize", target: "Brave" },
+      ]),
+      [{ action: "window_action", text: "minimize", target: "Brave" }],
+    );
+    assert.throws(() =>
+      validate([
+        { action: "window_action", text: "minimize", target: "../bad" },
+      ]),
+    );
   },
 );

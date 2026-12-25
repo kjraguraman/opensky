@@ -57,8 +57,22 @@ const { LocalCommands, folders, programs, validate } = require("./commands");
 const {
   windowsApps,
   openWindowsApp,
+  findWindowsApp,
   openInstalledWindowsApp,
   loadPackagedApps,
+  listRunningWindows,
+  runningAppNames,
+  matchRunningWindows,
+  closeButtonPoint,
+  titleBarButtonPoint,
+  findTitleBarButtonPoint,
+  findCloseControlPoint,
+  findActiveTabClosePoint,
+  foregroundWindowInfo,
+  focusWindowsWindow,
+  isWindowOpen,
+  isWindowMinimized,
+  isWindowForeground,
 } = require("./windows-apps");
 const Live = require("./realtime");
 const { Gemini } = require("./gemini");
@@ -1731,6 +1745,8 @@ function watchEscape() {
 function clearOverlay() {
   clearTimeout(clearMarks);
   clearTimeout(pointerTimer);
+  for (const done of pointerAcks.values()) done(null);
+  pointerAcks.clear();
   if (overlay && !overlay.isDestroyed()) {
     marks.hide();
     if (pointing) overlay.setContentProtection(false);
@@ -2139,8 +2155,16 @@ function barLeaves(seen) {
 }
 let requestId = 0;
 const requests = new Map();
+const pointerAcks = new Map();
+let pointerSeq = 0;
 ipcMain.on("result", (event, id, value, error) => {
   if (fromBar(event)) requests.get(id)?.(value, error);
+  else if (
+    overlay &&
+    !overlay.isDestroyed() &&
+    event.sender === overlay.webContents
+  )
+    pointerAcks.get(id)?.(value);
 });
 async function capture(signal) {
   const output = await driver.monitor(signal);
@@ -2243,17 +2267,72 @@ function mark(s, center) {
 let pointing = false,
   pointerTimer,
   unseen;
-async function showPointer({ x, y }, point, bounds) {
-  if (!overlay || overlay.isDestroyed()) return;
+let lastPointerPos = null;
+async function showPointer({ x, y }, point, bounds, minMs = 0) {
+  if (!overlay || overlay.isDestroyed()) return { arrived: true };
+  const wasPointing = pointing;
   clearTimeout(pointerTimer);
   clearTimeout(clearMarks);
   coverScreen();
   pointing = true;
   overlay.setContentProtection(true);
+  if (windows) overlay.setAlwaysOnTop?.(true, "screen-saver");
   marks.show();
+  if (windows) overlay.moveTop?.();
   const slow = !!config.slow;
-  sendMark({ action: "pointer", x, y, slow }, windows && point, bounds);
-  await delay(slow ? 720 : 220);
+  let waitMs = Math.max(minMs, 240);
+  if (slow) waitMs = 720;
+  else if (!wasPointing) waitMs = Math.max(minMs, 320);
+  else if (point && lastPointerPos) {
+    const dist = Math.hypot(
+      point.x - lastPointerPos.x,
+      point.y - lastPointerPos.y,
+    );
+    waitMs =
+      dist < 20
+        ? Math.max(minMs, 45)
+        : Math.max(
+            minMs,
+            Math.round(Math.min(280, Math.max(110, 45 + 6 * Math.sqrt(dist)))),
+          );
+  } else waitMs = Math.max(minMs, 220);
+  if (point) lastPointerPos = { x: point.x, y: point.y };
+  const realOverlay = typeof overlay.on === "function";
+  const id = realOverlay ? ++pointerSeq : undefined;
+  let ackPromise;
+  if (realOverlay) {
+    ackPromise = new Promise((resolve) => {
+      const done = (value) => {
+        clearTimeout(timer);
+        pointerAcks.delete(id);
+        resolve(value);
+      };
+      const timer = setTimeout(() => done(null), waitMs + 600);
+      pointerAcks.set(id, done);
+    });
+  }
+  const t0 = performance.now();
+  sendMark(
+    {
+      action: "pointer",
+      ...(id != null && { id }),
+      x,
+      y,
+      duration: waitMs,
+      slow,
+    },
+    windows && point,
+    bounds,
+  );
+  if (ackPromise) {
+    const ack = await ackPromise;
+    console.log(
+      `[opensky] visual=pointer id=${id} arrived=${!!ack?.arrived} ms=${Math.round(performance.now() - t0)} target=${point ? `${point.x},${point.y}` : `${Math.round(x)},${Math.round(y)}`}`,
+    );
+    return { arrived: !!ack?.arrived };
+  }
+  await delay(waitMs);
+  return { arrived: true };
 }
 function tapPointer() {
   if (pointing) overlay.webContents.send("mark", { action: "tap" });
@@ -2264,7 +2343,541 @@ function restPointer() {
   clearTimeout(pointerTimer);
   pointerTimer = setTimeout(clearOverlay, 900);
 }
-async function openProgram(name) {
+async function clickPointVisually(target, point, signal) {
+  const dip = screen.screenToDipPoint(point);
+  const mon = screen.getDisplayNearestPoint(dip);
+  const monBounds = monitorPixels(mon);
+  const normalized = {
+    x: Math.max(
+      0,
+      Math.min(1000, ((point.x - monBounds.x) * 1000) / monBounds.width),
+    ),
+    y: Math.max(
+      0,
+      Math.min(1000, ((point.y - monBounds.y) * 1000) / monBounds.height),
+    ),
+  };
+  const glide = await showPointer(normalized, point, monBounds);
+  signal.throwIfAborted();
+  if (glide && glide.arrived === false)
+    throw Error("Paused · Could not confirm visual cursor arrival.");
+  const verifyTarget = () => {
+    signal.throwIfAborted();
+    if (!isWindowForeground(target))
+      throw Error("Paused · The target changed. Ask again.");
+  };
+  verifyTarget();
+  if (visibility.park(dip)) await delay(35);
+  verifyTarget();
+  await pointer.borrow(point, verifyTarget, async (place) => {
+    verifyTarget();
+    tapPointer();
+    await delay(24);
+    verifyTarget();
+    return driver.click(place, "left", 1);
+  });
+}
+const appLocks = new Map();
+async function withAppLock(key, fn) {
+  const prev = appLocks.get(key) || Promise.resolve();
+  let release;
+  const current = new Promise((r) => (release = r));
+  appLocks.set(key, current);
+  await prev;
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (appLocks.get(key) === current) appLocks.delete(key);
+  }
+}
+function traceAction(action, target, startedAt, outcome, resolver = "") {
+  if (!windows) return;
+  const ms = Math.round(performance.now() - startedAt);
+  console.log(
+    `[opensky] action=${action} target=${target || "-"} ms=${ms}${resolver ? " resolver=" + resolver : ""} outcome=${outcome}`,
+  );
+}
+async function performVisualChromeAction(action, signal) {
+  const started = performance.now();
+  const info = foregroundWindowInfo();
+  if (!info || !info.rect) {
+    traceAction(action, "", started, "no_window");
+    return {
+      done: false,
+      message: "No active window found to perform " + action + ".",
+    };
+  }
+  let hit = null;
+  try {
+    hit = await guard.access.run("resolveAction", {
+      action,
+      right: info.rect.right,
+      top: info.rect.top,
+      dpi: info.dpi,
+    });
+  } catch {
+    // Helper lookup failed.
+  }
+  signal.throwIfAborted();
+  if (!hit) {
+    traceAction(action, String(info.Id), started, "not_found", "UIA");
+    return {
+      done: false,
+      message:
+        "Could not find a visible " +
+        action.replace("_", " ") +
+        " button in the active window.",
+    };
+  }
+  await clickPointVisually(info, { x: hit.x, y: hit.y }, signal);
+  await delay(action === "new_tab" ? 100 : 80);
+  traceAction(action, hit.name || String(info.Id), started, "success", "UIA");
+  return {
+    done: true,
+    message:
+      "Visually clicked " +
+      (hit.name || action.replace("_", " ")) +
+      " in the active window.",
+  };
+}
+async function closeTabVisually(target, signal) {
+  const started = performance.now();
+  const info = foregroundWindowInfo();
+  if (!info) {
+    traceAction("close_tab", target || "active", started, "no_window");
+    return {
+      closed: false,
+      message: "No active window found to close a tab.",
+    };
+  }
+  const query =
+    typeof target === "string" && target.trim() ? target.trim() : undefined;
+  let tabClose = null;
+  try {
+    tabClose = await guard.access.run("tabClose", { target: query });
+  } catch {
+    // Fall back to PowerShell lookup below when targeting active tab.
+  }
+  signal.throwIfAborted();
+  if (!tabClose && !query) {
+    tabClose = await findActiveTabClosePoint();
+    signal.throwIfAborted();
+  }
+  if (tabClose?.needsSelect) {
+    // Background tab hides its X button until selected — click the tab visually first.
+    await clickPointVisually(info, { x: tabClose.x, y: tabClose.y }, signal);
+    await delay(100);
+    signal.throwIfAborted();
+    tabClose = await guard.access.run("tabClose", { target: undefined });
+    signal.throwIfAborted();
+    if (!tabClose) tabClose = await findActiveTabClosePoint();
+    signal.throwIfAborted();
+  }
+  if (tabClose) {
+    await clickPointVisually(info, { x: tabClose.x, y: tabClose.y }, signal);
+    await delay(120);
+    traceAction(
+      "close_tab",
+      tabClose.name || query || "active",
+      started,
+      "success",
+      "UIA",
+    );
+    return {
+      closed: true,
+      message:
+        "Visually clicked the Close button on the tab" +
+        (tabClose.name ? " (" + tabClose.name + ")." : "."),
+    };
+  }
+  traceAction("close_tab", query || "active", started, "not_found", "UIA");
+  return {
+    closed: false,
+    message:
+      "Could not find a visible Close button for " +
+      (query ? "the " + query + " tab." : "the active tab."),
+  };
+}
+let lastMinimizedWindow = null;
+async function windowActionVisually(kind, signal, targetApp = null) {
+  let info = foregroundWindowInfo();
+  let label = "the active window";
+  if (targetApp) {
+    const running = await listRunningWindows();
+    signal.throwIfAborted();
+    const found = matchRunningWindows(targetApp, running);
+    if (found.protected)
+      return {
+        done: false,
+        message: targetApp + " cannot be changed automatically.",
+      };
+    if (!found.matches.length) {
+      const names = runningAppNames(running);
+      const hint = names.length
+        ? " Running apps: " + names.slice(0, 20).join(", ") + "."
+        : "";
+      return {
+        done: false,
+        message: targetApp + " is not running." + hint,
+      };
+    }
+    const target = found.matches[0];
+    label = target.Name;
+    if (kind === "minimize" && isWindowMinimized(target))
+      return { done: true, message: target.Name + " is already minimized." };
+    if (kind === "maximize" && target.maximized && !isWindowMinimized(target))
+      return { done: true, message: target.Name + " is already maximized." };
+    if (kind === "restore" && !isWindowMinimized(target) && !target.maximized)
+      return { done: true, message: target.Name + " is already restored." };
+    const raised = await focusWindowsWindow(target);
+    signal.throwIfAborted();
+    if (!raised?.focused)
+      return {
+        done: false,
+        message:
+          "Found " +
+          target.Name +
+          " running, but could not bring it to the front to " +
+          kind +
+          " it.",
+      };
+    if (kind === "restore" && isWindowMinimized(target))
+      return { done: true, message: "Restored " + target.Name + "." };
+    info = {
+      Id: target.Id,
+      Handle: target.Handle,
+      rect: raised.rect,
+      dpi: raised.dpi,
+      minimized: false,
+      maximized: raised.maximized,
+    };
+    if (kind === "maximize" && info.maximized)
+      return { done: true, message: target.Name + " is already maximized." };
+    if (kind === "restore" && !info.maximized && !info.minimized)
+      return { done: true, message: "Restored " + target.Name + "." };
+  }
+  // Right after minimizing a window, "maximize window" / "restore window"
+  // should bring that minimized window back instead of acting on whatever
+  // window fell behind it.
+  if (
+    !targetApp &&
+    (kind === "maximize" || kind === "restore") &&
+    lastMinimizedWindow &&
+    Date.now() - lastMinimizedWindow.at < 60_000 &&
+    isWindowMinimized(lastMinimizedWindow)
+  ) {
+    const prev = lastMinimizedWindow;
+    lastMinimizedWindow = null;
+    const raised = await focusWindowsWindow(prev);
+    signal.throwIfAborted();
+    if (!raised?.focused)
+      return {
+        done: false,
+        message: "Could not restore the previously minimized window.",
+      };
+    if (kind === "restore")
+      return {
+        done: true,
+        message: "Restored the previously minimized window.",
+      };
+    if (raised.maximized)
+      return { done: true, message: "Restored the maximized window." };
+    info = {
+      Id: prev.Id,
+      Handle: prev.Handle,
+      rect: raised.rect,
+      dpi: raised.dpi,
+      minimized: false,
+      maximized: raised.maximized,
+    };
+  }
+  if (!info || !info.rect)
+    return {
+      done: false,
+      message: "No active window found to " + kind + ".",
+    };
+  if (kind === "maximize" && info.maximized)
+    return { done: true, message: label + " is already maximized." };
+  if (kind === "restore" && !info.maximized && !info.minimized)
+    return { done: true, message: label + " is already restored." };
+  let point = null;
+  try {
+    point = await guard.access.run("titleButton", {
+      kind,
+      right: info.rect.right,
+      top: info.rect.top,
+      dpi: info.dpi,
+    });
+    signal.throwIfAborted();
+  } catch {
+    // Fall through to UIA snapshot below.
+  }
+  if (!point) {
+    try {
+      const snap = await guard.access.run("snapshot", {
+        at: null,
+        named: true,
+      });
+      signal.throwIfAborted();
+      point = findTitleBarButtonPoint(
+        snap?.controls,
+        info.rect,
+        kind,
+        info.dpi,
+      );
+    } catch {
+      // Never click guessed caption coordinates — they can hit Close!
+    }
+  }
+  if (!point)
+    return {
+      done: false,
+      message:
+        "Could not find a verified " +
+        kind +
+        " button on " +
+        label +
+        ". I did not click a guessed position.",
+    };
+  await clickPointVisually(info, point, signal);
+  if (kind === "minimize")
+    lastMinimizedWindow = {
+      Id: info.Id,
+      Handle: info.Handle,
+      at: Date.now(),
+    };
+  else lastMinimizedWindow = null;
+  // Poll briefly and verify the actual OS window state changed.
+  let verified = false;
+  for (let i = 0; i < 16; i++) {
+    await delay(25);
+    signal.throwIfAborted();
+    if (!isWindowOpen(info)) {
+      if (kind === "minimize") lastMinimizedWindow = null;
+      return {
+        done: false,
+        message:
+          "Unexpected: " +
+          label +
+          " closed instead of performing " +
+          kind +
+          ".",
+      };
+    }
+    const minNow = isWindowMinimized(info);
+    const now = foregroundWindowInfo();
+    if (
+      (kind === "minimize" && minNow) ||
+      (kind === "maximize" && now?.Id === info.Id && now.maximized) ||
+      (kind === "restore" && now?.Id === info.Id && !now.maximized && !minNow)
+    ) {
+      verified = true;
+      break;
+    }
+  }
+  if (!verified)
+    return {
+      done: false,
+      message:
+        "Clicked " +
+        kind +
+        " on " +
+        label +
+        ", but Windows did not confirm the state change.",
+    };
+  return {
+    done: true,
+    message: "Visually clicked " + kind + " on " + label + ".",
+  };
+}
+async function closeAppVisually(name, signal) {
+  const running = await listRunningWindows();
+  signal.throwIfAborted();
+  const found = matchRunningWindows(name, running);
+  if (found.protected)
+    return {
+      closed: false,
+      message: name + " cannot be closed automatically.",
+    };
+  if (!found.matches.length) {
+    const names = runningAppNames(running);
+    const hint = names.length
+      ? " Running apps: " + names.slice(0, 20).join(", ") + "."
+      : "";
+    return { closed: false, message: name + " is not running." + hint };
+  }
+  const target = found.matches[0];
+  const explicitTerminal =
+    /^(?:terminal|windows terminal|command prompt|cmd|powershell|pwsh)$/i.test(
+      name.trim(),
+    );
+  const isTerminalHost = [
+    "windowsterminal",
+    "cmd",
+    "powershell",
+    "pwsh",
+  ].includes((target.Name || "").toLowerCase());
+  if (isTerminalHost && (!explicitTerminal || !app.isPackaged))
+    return {
+      closed: false,
+      message:
+        "Refused to close " +
+        target.Name +
+        " because it may be hosting Opensky.",
+    };
+  const raised = await focusWindowsWindow(target);
+  signal.throwIfAborted();
+  if (!raised?.focused)
+    return {
+      closed: false,
+      message:
+        "Found " +
+        target.Name +
+        " running, but could not bring it to the front to click Close.",
+    };
+  const { rect, dpi } = raised;
+  let closePoint = null;
+  try {
+    closePoint = await guard.access.run("titleButton", {
+      kind: "close",
+      right: rect.right,
+      top: rect.top,
+      dpi,
+    });
+    signal.throwIfAborted();
+  } catch {
+    // Fall through to snapshot / DWM geometry below.
+  }
+  if (!closePoint) {
+    try {
+      const snap = await guard.access.run("snapshot", {
+        at: null,
+        named: true,
+      });
+      signal.throwIfAborted();
+      closePoint = findCloseControlPoint(snap?.controls, rect, dpi);
+    } catch {
+      // Never click guessed title-bar coordinates.
+    }
+  }
+  if (!closePoint)
+    return {
+      closed: false,
+      message:
+        "Could not find a verified Close button on " +
+        target.Name +
+        ". I did not click a guessed position.",
+    };
+  await clickPointVisually(target, closePoint, signal);
+  // Poll quickly with Win32 IsWindow instead of sleeping + spawning PowerShell.
+  let stillOpen = true;
+  for (let i = 0; i < 20; i++) {
+    await delay(25);
+    signal.throwIfAborted();
+    if (!isWindowOpen(target)) {
+      stillOpen = false;
+      break;
+    }
+  }
+  if (stillOpen)
+    return {
+      closed: false,
+      message:
+        "Clicked Close on " +
+        target.Name +
+        ", but its window is still open (it may be asking to save or confirm).",
+    };
+  return {
+    closed: true,
+    message: "Clicked Close on " + target.Name + " and closed it.",
+  };
+}
+async function glideToPoint(point, signal, minMs = 0) {
+  const dip = screen.screenToDipPoint(point);
+  const mon = screen.getDisplayNearestPoint(dip);
+  const monBounds = monitorPixels(mon);
+  const normalized = {
+    x: Math.max(
+      0,
+      Math.min(1000, ((point.x - monBounds.x) * 1000) / monBounds.width),
+    ),
+    y: Math.max(
+      0,
+      Math.min(1000, ((point.y - monBounds.y) * 1000) / monBounds.height),
+    ),
+  };
+  const glide = await showPointer(normalized, point, monBounds, minMs);
+  signal?.throwIfAborted();
+  return { dip, arrived: glide?.arrived !== false };
+}
+async function clickScreenPoint(point, signal, minMs = 320) {
+  const { dip, arrived } = await glideToPoint(point, signal, minMs);
+  if (!arrived)
+    throw Error("Paused · Could not confirm visual cursor arrival.");
+  const verify = () => signal?.throwIfAborted();
+  verify();
+  if (visibility.park(dip)) await delay(35);
+  verify();
+  await pointer.borrow(point, verify, async (place) => {
+    verify();
+    tapPointer();
+    await delay(24);
+    verify();
+    return driver.click(place, "left", 1);
+  });
+}
+let preaimTask = null;
+async function preaimStep(step) {
+  if (!windows || busy || reviewing() || !ownPointer) return;
+  const token = epoch;
+  const key = `${step.action}:${step.text || ""}`;
+  const check = () => token === epoch && !busy && !reviewing();
+  const runLookup = async () => {
+    let hit = null;
+    if (step.action === "open" && step.text)
+      hit = await guard.access.run("taskbarButton", { query: step.text });
+    else if (step.action === "new_tab") {
+      const info = foregroundWindowInfo();
+      if (info?.rect)
+        hit = await guard.access.run("resolveAction", {
+          action: "new_tab",
+          right: info.rect.right,
+          top: info.rect.top,
+          dpi: info.dpi,
+        });
+    } else if (step.action === "close_tab")
+      hit = await guard.access.run("tabClose", { target: step.text });
+    else if (step.action === "window_action" && step.text) {
+      const info = foregroundWindowInfo();
+      if (info?.rect)
+        hit = await guard.access.run("titleButton", {
+          kind: step.text,
+          right: info.rect.right,
+          top: info.rect.top,
+          dpi: info.dpi,
+        });
+    }
+    return hit;
+  };
+  const promise = runLookup().catch(() => null);
+  preaimTask = { key, at: performance.now(), promise };
+  try {
+    const hit = await promise;
+    if (!hit || !check()) return;
+    await glideToPoint({ x: hit.x, y: hit.y });
+  } catch {
+    // Pre-aim is best-effort visual feedback only — never clicks or fails a turn.
+  }
+}
+const startSearchNames = {
+  files: "File Explorer",
+  settings: "Settings",
+  calculator: "Calculator",
+  notes: "Notepad",
+  textedit: "Notepad",
+};
+async function openProgram(name, signal = guard.signal) {
   if (folders.includes(name)) {
     const error = await shell.openPath(app.getPath(name));
     if (error) throw Error("Could not open the " + name + " folder.");
@@ -2275,11 +2888,206 @@ async function openProgram(name) {
     return;
   }
   if (process.platform === "win32") {
-    if (windowsApps.includes(name)) return openWindowsApp(name);
-    if (!Object.hasOwn(programs, name))
-      return openInstalledWindowsApp(name, {
-        openPath: (file) => shell.openPath(file),
-      });
+    return withAppLock(name.toLowerCase(), async () => {
+      const started = performance.now();
+      let existing = null;
+      if (name !== "files") {
+        try {
+          const running = await listRunningWindows();
+          existing = matchRunningWindows(name, running);
+        } catch {
+          // Proceed below if inspecting running windows fails.
+        }
+        const fg = foregroundWindowInfo();
+        if (
+          existing &&
+          !existing.protected &&
+          existing.matches.length > 0 &&
+          fg?.Id === existing.matches[0].Id
+        ) {
+          traceAction(
+            "open",
+            existing.matches[0].Name,
+            started,
+            "already_front",
+          );
+          return existing.matches[0].Name + ".exe";
+        }
+      }
+      // 1. Visual Skydive flow: glide to the taskbar icon (running or pinned) and click it.
+      let trayHit = null;
+      const aimKey = `open:${name}`;
+      if (preaimTask && performance.now() - preaimTask.at < 3000) {
+        const recent = preaimTask;
+        const result = await Promise.race([
+          recent.promise,
+          delay(250).then(() => null),
+        ]);
+        if (recent.key === aimKey && result) trayHit = result;
+      }
+      signal?.throwIfAborted();
+      if (!trayHit) {
+        try {
+          trayHit = await guard.access.run("taskbarButton", { query: name });
+        } catch {
+          // Fall through.
+        }
+      }
+      signal?.throwIfAborted();
+      console.log(
+        `[opensky] open req=${name} existing=${existing?.matches?.length || 0} tray=${trayHit ? `${trayHit.name}@${trayHit.x},${trayHit.y}` : "null"}`,
+      );
+      if (trayHit) {
+        await clickScreenPoint({ x: trayHit.x, y: trayHit.y }, signal);
+        for (let i = 0; i < 30; i++) {
+          await delay(40);
+          signal?.throwIfAborted();
+          const now = await listRunningWindows();
+          const found = matchRunningWindows(name, now);
+          const fg = foregroundWindowInfo();
+          if (!found.protected && found.matches.some((m) => m.Id === fg?.Id)) {
+            traceAction(
+              "open",
+              trayHit.name || name,
+              started,
+              "taskbar_click",
+              "UIA",
+            );
+            return found.matches.find((m) => m.Id === fg?.Id).Name + ".exe";
+          }
+        }
+        // Multiple windows on taskbar can show a preview strip — finish by focusing directly.
+        if (existing && !existing.protected && existing.matches.length > 0) {
+          const target = existing.matches[0];
+          const raised = await focusWindowsWindow(target);
+          if (raised?.focused) {
+            traceAction(
+              "open",
+              target.Name,
+              started,
+              "focused_existing",
+              "Win32",
+            );
+            return target.Name + ".exe";
+          }
+        }
+        traceAction(
+          "open",
+          trayHit.name || name,
+          started,
+          "taskbar_clicked",
+          "UIA",
+        );
+        return;
+      }
+      // 2. Running app without a matching taskbar icon — focus existing window cleanly.
+      if (existing && !existing.protected && existing.matches.length > 0) {
+        const target = existing.matches[0];
+        const raised = await focusWindowsWindow(target);
+        if (raised?.focused) {
+          traceAction(
+            "open",
+            target.Name,
+            started,
+            "focused_existing",
+            "Win32",
+          );
+          return target.Name + ".exe";
+        }
+        traceAction("open", target.Name, started, "focus_failed", "Win32");
+        throw Error(
+          target.Name +
+            " is already running, but Windows did not bring it to the front.",
+        );
+      }
+      // 3. Not running and not pinned: visually click Search/Start and type verified app name.
+      const installed = findWindowsApp(name);
+      const displayName =
+        installed?.name ||
+        (Object.hasOwn(startSearchNames, name)
+          ? startSearchNames[name]
+          : Object.hasOwn(programs, name)
+            ? name
+            : null);
+      if (displayName && !/^[\\/:]|https?:/i.test(displayName)) {
+        let startHit = null;
+        try {
+          startHit =
+            (await guard.access.run("taskbarButton", {
+              query: "__search__",
+            })) ||
+            (await guard.access.run("taskbarButton", { query: "__start__" }));
+        } catch {
+          // Fall through to native launch below.
+        }
+        signal?.throwIfAborted();
+        if (startHit) {
+          const beforeSearch = foregroundWindowInfo();
+          await clickScreenPoint({ x: startHit.x, y: startHit.y }, signal);
+          let searchPid = null;
+          for (let i = 0; i < 12; i++) {
+            await delay(50);
+            signal?.throwIfAborted();
+            const now = foregroundWindowInfo();
+            if (
+              now?.Id &&
+              now.Id !== process.pid &&
+              (!beforeSearch?.Id || now.Id !== beforeSearch.Id)
+            ) {
+              searchPid = now.Id;
+              break;
+            }
+          }
+          if (searchPid && !driver.typing?.()) {
+            await driver.type(displayName);
+            await delay(360);
+            signal?.throwIfAborted();
+            const afterType = foregroundWindowInfo();
+            if (!driver.typing?.() && afterType?.Id === searchPid) {
+              await driver.press("enter");
+              traceAction(
+                "open",
+                displayName,
+                started,
+                "start_menu_visual",
+                "UIA",
+              );
+              return;
+            }
+          }
+        }
+      }
+      console.log(
+        `[opensky] open req=${name} branch=direct_launch (no taskbar/start match)`,
+      );
+      traceAction("open", name, started, "launching");
+      if (windowsApps.includes(name)) return openWindowsApp(name);
+      if (!Object.hasOwn(programs, name)) {
+        if (!installed)
+          throw Error(
+            name +
+              " is not installed on this PC. I did not open a different app.",
+          );
+        return openInstalledWindowsApp(name, {
+          openPath: (file) => shell.openPath(file),
+        });
+      }
+      const fallback = programs[name][1];
+      if (fallback.endsWith(".exe")) {
+        await new Promise((resolve, reject) => {
+          const child = require("node:child_process").spawn(fallback, [], {
+            detached: true,
+            stdio: "ignore",
+          });
+          child.once("error", reject);
+          child.once("spawn", () => {
+            child.unref();
+            resolve();
+          });
+        });
+        if (fallback !== "calc.exe") return fallback;
+      } else await shell.openExternal(fallback);
+    });
   }
   const target = programs[name][mac ? 0 : 1];
   if (mac) {
@@ -2311,7 +3119,7 @@ function programInFront(expected) {
 // A browser link, folder or Store app can be handed off without identifying
 // the receiving app. Don't take a screenshot to confirm a local command.
 async function openLocal(name, signal) {
-  const expected = await openProgram(name);
+  const expected = await openProgram(name, signal);
   signal.throwIfAborted();
   // Give a cold start a moment. Only re-read the app in front, never launch
   // again or send input to find out whether the handoff worked.
@@ -2874,6 +3682,46 @@ async function execute(steps, localOnly, resolveStep, checkCapture, progress) {
         : "Saved " + path.basename(file);
       continue;
     }
+    if (a === "new_tab" && windows) {
+      signal.throwIfAborted();
+      const outcome = await performVisualChromeAction("new_tab", signal);
+      signal.throwIfAborted();
+      returned = null;
+      result = localOnly && outcome.done ? tr("Done") : outcome.message;
+      continue;
+    }
+    if (a === "page_action" && windows) {
+      signal.throwIfAborted();
+      const outcome = await performVisualChromeAction(s.text, signal);
+      signal.throwIfAborted();
+      returned = null;
+      result = localOnly && outcome.done ? tr("Done") : outcome.message;
+      continue;
+    }
+    if (a === "close_tab" && windows) {
+      signal.throwIfAborted();
+      const outcome = await closeTabVisually(s.text, signal);
+      signal.throwIfAborted();
+      returned = null;
+      result = localOnly && outcome.closed ? tr("Done") : outcome.message;
+      continue;
+    }
+    if (a === "window_action" && windows) {
+      signal.throwIfAborted();
+      const outcome = await windowActionVisually(s.text, signal, s.target);
+      signal.throwIfAborted();
+      returned = null;
+      result = localOnly && outcome.done ? tr("Done") : outcome.message;
+      continue;
+    }
+    if (a === "close" && windows) {
+      signal.throwIfAborted();
+      const outcome = await closeAppVisually(s.text, signal);
+      signal.throwIfAborted();
+      returned = null;
+      result = localOnly && outcome.closed ? tr("Done") : outcome.message;
+      continue;
+    }
     if (a === "open") {
       if (!localOnly) await check();
       signal.throwIfAborted();
@@ -3285,6 +4133,7 @@ function connect() {
       offerStop(token);
       return shot;
     },
+    preaim: preaimStep,
     point: (text) => inPlace(() => guard.point(text, config.language)),
     partial: (text) => ui("partial", text),
     numbers: (text) => {
@@ -3393,6 +4242,7 @@ function connect() {
       if (version !== displayVersion) return "";
       if (token === epoch && (background !== true || working))
         guard.saw(frame, hands);
+      else if (token === epoch) guard.sawApp(frame);
       if (token !== epoch || count !== reviewCount() || reviewing()) return "";
       if (background !== true) offerStop(token);
       pictures = [frame, ...pictures].slice(0, 2);
@@ -4194,6 +5044,8 @@ else
       focusable: false,
       ...primary().bounds,
     });
+    if (process.platform === "win32")
+      overlay.setAlwaysOnTop?.(true, "screen-saver");
     overlay.setIgnoreMouseEvents(true);
     if (process.platform === "win32") {
       overlay.setContentProtection(true);

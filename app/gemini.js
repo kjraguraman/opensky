@@ -388,11 +388,105 @@ class Gemini {
       .replace(/[.!?]+$/, "")
       .trim();
     const step = local(text, this.language);
-    const newTab = step?.action === "press" && step.text === "primary+t";
+    // On Windows, let visual tab actions (new_tab / clicking '+') run without
+    // forcing a silent Ctrl+T shortcut.
+    const newTab =
+      process.platform !== "win32" &&
+      step?.action === "press" &&
+      step.text === "primary+t";
     turn.builtin =
       step?.action === "scroll" || newTab || /^press space$/i.test(text)
         ? step
         : null;
+    // Skydive-like speed: start gliding the visible pointer immediately
+    // (never clicks) AND dispatch exact, safe, single-step Windows commands
+    // locally after a brief debounce instead of waiting 2-3 seconds for
+    // Gemini's cloud tool-call round-trip.
+    if (
+      this.preaim &&
+      step &&
+      ["open", "close_tab", "new_tab", "window_action"].includes(step.action)
+    ) {
+      const aimKey = `${step.action}:${step.text || ""}`;
+      if (turn.aimKey !== aimKey) {
+        turn.aimKey = aimKey;
+        Promise.resolve(this.preaim(step)).catch(() => {});
+      }
+    }
+    const fastActions = [
+      "open",
+      "window_action",
+      "new_tab",
+      "close_tab",
+      "page_action",
+    ];
+    const compound =
+      /\b(?:and|then|after|switch|list|show|search|type|click|sign in|log in|navigate|go to)\b/i.test(
+        text,
+      ) || text.includes(",");
+    const canFast =
+      process.platform === "win32" &&
+      this.direct &&
+      this.streaming &&
+      typeof this.act === "function" &&
+      !turn.rounds &&
+      !turn.pending &&
+      !turn.answered &&
+      !this.speaking &&
+      step &&
+      fastActions.includes(step.action) &&
+      !compound;
+    clearTimeout(turn.fastTimer);
+    turn.fastTimer = null;
+    if (turn.cancelFast) {
+      turn.controller.signal.removeEventListener("abort", turn.cancelFast);
+      turn.cancelFast = null;
+    }
+    if (canFast) {
+      const waitMs = step.action === "open" ? 220 : 160;
+      const cancelFast = () => {
+        clearTimeout(turn.fastTimer);
+        turn.fastTimer = null;
+      };
+      const runFast = () => {
+        if (
+          this.turn !== turn ||
+          turn.controller.signal.aborted ||
+          turn.rounds ||
+          turn.pending ||
+          turn.answered ||
+          this.speaking
+        )
+          return;
+        turn.fastTimer = null;
+        turn.rounds = 1;
+        turn.pending = new Set(["local-fast"]);
+        turn.controller.signal.removeEventListener("abort", cancelFast);
+        turn.cancelFast = null;
+        Promise.resolve(this.act([step], true))
+          .then((out) => {
+            if (this.turn !== turn || turn.controller.signal.aborted) return;
+            turn.controller.abort();
+            this.turn = null;
+            clearTimeout(this.timer);
+            this.done(typeof out === "string" && out ? out : "Done");
+            this.renewIfIdle();
+          })
+          .catch((err) => {
+            if (this.turn !== turn || turn.controller.signal.aborted) return;
+            turn.controller.abort();
+            this.turn = null;
+            clearTimeout(this.timer);
+            this.done(err?.message || "Could not complete that action.");
+            this.renewIfIdle();
+          });
+      };
+      turn.cancelFast = cancelFast;
+      turn.controller.signal.addEventListener("abort", cancelFast, {
+        once: true,
+      });
+      turn.fastTimer = setTimeout(runFast, waitMs);
+    }
     turn.target = /^(?:point (?:at|to)|highlight) (?:the )?(.{1,120})$/i.exec(
       text,
     )?.[1];
@@ -567,6 +661,8 @@ class Gemini {
     return true;
   }
   async execute(turn, calls) {
+    clearTimeout(turn.fastTimer);
+    turn.fastTimer = null;
     if (calls.every((c) => this.seen.has(c.id))) return;
     const single = !!(turn.builtin || turn.target);
     if (single && turn.pending) return;
@@ -620,6 +716,20 @@ class Gemini {
         throw Error("A pointing request can only draw a marker.");
       } else batches[0] = [first];
     }
+    // Semantic intent guard: never allow a close call when the user clearly
+    // asked to minimize/minimise, maximize/maximise, or restore.
+    const spokenText = (turn.heard ?? turn.asked ?? "").trim();
+    if (
+      /^(?:please\s+)?(?:minimi[sz]e|maximi[sz]e|restore)\b/i.test(
+        spokenText,
+      ) &&
+      !/\b(?:close|quit|exit)\b/i.test(spokenText) &&
+      batches.flat().some((s) => s.action === "close")
+    ) {
+      throw Error(
+        "Refused: the user asked to minimize, maximize, or restore — never to close.",
+      );
+    }
     // Live providers can retry an action with a new call ID before the
     // updated screen arrives. Don't apply an identical input twice.
     const comparison = batches.map(
@@ -671,7 +781,24 @@ class Gemini {
           ? oneAtATime
           : skip
             ? already
-            : await (this.bind ? turn.invoke(input) : this.act(input));
+            : await (this.bind ? turn.invoke(input) : this.act(input)).catch(
+                (err) => {
+                  const staleTarget =
+                    err?.message === "Paused · The target changed. Ask again.";
+                  const canRetry =
+                    staleTarget &&
+                    !single &&
+                    this.bind &&
+                    !err?.answered &&
+                    this.turn === turn &&
+                    (turn.staleRetries ?? 0) < 2;
+                  if (!canRetry) throw err;
+                  turn.staleRetries = (turn.staleRetries ?? 0) + 1;
+                  turn.previous = null;
+                  turn.requestFrame = null;
+                  return "The screen changed before this step ran, so nothing was sent. Inspect the updated screen and decide your next step.";
+                },
+              );
         if (this.turn !== turn) return;
         if (turn.invoke?.unsent?.()) {
           // Nothing ran, so it isn't done, and the same call isn't a repeat.
@@ -688,15 +815,44 @@ class Gemini {
       turn.partly = results.some(({ response }) =>
         /\bnot sent\b/i.test(response.output),
       );
-      // The app already knows when an exact one-step request is complete.
-      // Acknowledge it without asking the model to act or narrate again.
-      if (single) {
+      // Skip the redundant screenshot round-trip only for standalone
+      // single-step window/tab actions. Compound requests must continue to
+      // the next screen and next step.
+      const rawRequest = (turn.heard ?? turn.asked ?? "").trim();
+      const compoundRequest =
+        /\b(?:and|then|after|switch|list|show|search|type|click|sign in|log in|navigate|go to)\b/i.test(
+          rawRequest,
+        ) || rawRequest.includes(",");
+      const onlyAction =
+        batches.length === 1 && batches[0].length === 1
+          ? batches[0][0].action
+          : null;
+      const localVerified =
+        turn.rounds === 1 &&
+        !compoundRequest &&
+        [
+          "close",
+          "new_tab",
+          "close_tab",
+          "window_action",
+          "page_action",
+        ].includes(onlyAction) &&
+        !/not running|could not|cannot|still open|paused/i.test(
+          results[0]?.response?.output || "",
+        );
+      if (single || localVerified) {
         for (const message of this.wire.results(results, null, true))
           this.send(message);
         this.turn = null;
         turn.controller.abort();
         clearTimeout(this.timer);
-        this.done(turn.target ? "Marked · " + turn.target : "Done");
+        this.done(
+          turn.target
+            ? "Marked · " + turn.target
+            : localVerified
+              ? results[0].response.output
+              : "Done",
+        );
         this.renewIfIdle();
         return;
       }

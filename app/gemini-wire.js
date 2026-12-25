@@ -6,14 +6,14 @@ const { instructions } = require("./realtime");
 function prompt(preferences) {
   return (
     instructions +
-    "\nYou receive a live desktop view. Wait for a spoken or typed request. Never act on a screen change alone. Call desktop immediately without narration. Wait for its result and the new screen before the next batch. For a single action, call the tool once. Do not repeat a scroll, keypress, click or label while the interface is updating. After success reply with one short sentence.\nUser preferences: " +
+    "\nYou receive a live desktop view. Wait for a spoken or typed request. Never act on a screen change alone. Call desktop immediately without narration. Wait for its result and the new screen before the next step. Execute multi-step requests autonomously one desktop call at a time until the user's full goal is visible on screen — never tell the user to click a button, arrow, or menu you can click yourself. Do not repeat a scroll, keypress, click or label while the interface is updating. After the full goal is done, reply with one short sentence.\nUser preferences: " +
     (preferences || "")
   );
 }
 
 // What goes with the picture after a step.
 const nextStep =
-  "The screen after that step. Don’t repeat what the result says was sent. If nothing is left to do, answer in one short sentence. Otherwise do the next step.";
+  "The screen after that step. Don’t repeat what the result says was sent. If the user’s full request is not finished yet (for example, a menu, popover, dropdown, or arrow still needs to be opened or expanded), immediately call desktop for the next step yourself — never tell the user to click it. Match any spoken name, username, email, or number phonetically and fuzzily against the visible items on screen. Answer in one short sentence only once the request is complete, blocked, or needs the user’s choice or credentials.";
 // A spoken request whose answer Google lost. Its words are in the conversation.
 const spokenAgain =
   "Your answer to what I just said got lost, and nothing was done. This is the screen now. Do what I asked.";

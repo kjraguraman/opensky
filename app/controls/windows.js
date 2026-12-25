@@ -104,6 +104,35 @@ function createAdapter(
 ) {
   function run(method, options) {
     const { window, control, signal, check } = options ?? {};
+    if (method === "taskbarButton")
+      return names
+        ? names.taskbarButton(options?.query, signal)
+        : Promise.resolve(null);
+    if (method === "resolveAction")
+      return names
+        ? names.resolveAction(
+            options?.action,
+            options?.right,
+            options?.top,
+            options?.dpi,
+            options?.target,
+            signal,
+          )
+        : Promise.resolve(null);
+    if (method === "titleButton")
+      return names
+        ? names.titleButton(
+            options?.kind,
+            options?.right,
+            options?.top,
+            options?.dpi,
+            signal,
+          )
+        : Promise.resolve(null);
+    if (method === "tabClose")
+      return names
+        ? names.tabClose(options?.target, signal)
+        : Promise.resolve(null);
     const reading = method === "snapshot",
       press = method === "press";
     const failure = reading ? null : false;
@@ -247,6 +276,10 @@ function createAdapter(
   return {
     close: () => names?.dispose(),
     snapshot: (options) => run("snapshot", options),
+    tabClose: (options) => run("tabClose", options),
+    titleButton: (options) => run("titleButton", options),
+    resolveAction: (options) => run("resolveAction", options),
+    taskbarButton: (options) => run("taskbarButton", options),
     matches: (options) => run("matches", options),
     press: (options) => run("press", options),
   };
@@ -402,6 +435,105 @@ function createKeys(
     async snapshot(signal) {
       const reply = await ask({ self: process.pid, named: true }, signal);
       return signal?.aborted ? null : snapshotData(reply?.view, true);
+    },
+    async taskbarButton(query, signal) {
+      if (typeof query !== "string" || !query.trim()) return null;
+      const reply = await ask(
+        { self: process.pid, taskbarButton: true, query: query.trim() },
+        signal,
+      );
+      const hit = reply?.taskbarButton;
+      if (
+        signal?.aborted ||
+        !hit ||
+        !Number.isFinite(hit.x) ||
+        !Number.isFinite(hit.y)
+      )
+        return null;
+      return {
+        x: hit.x,
+        y: hit.y,
+        name: typeof hit.name === "string" ? hit.name : "",
+        running: !!hit.running,
+      };
+    },
+    async resolveAction(action, right, top, dpi, target, signal) {
+      const reply = await ask(
+        {
+          self: process.pid,
+          resolveAction: true,
+          action,
+          right: Math.round(right || 0),
+          top: Math.round(top || 0),
+          dpi: Math.round(dpi || 96),
+          ...(typeof target === "string" && target.trim()
+            ? { target: target.trim() }
+            : {}),
+        },
+        signal,
+      );
+      const hit = reply?.resolveAction;
+      if (
+        signal?.aborted ||
+        !hit ||
+        !Number.isFinite(hit.x) ||
+        !Number.isFinite(hit.y)
+      )
+        return null;
+      return {
+        x: hit.x,
+        y: hit.y,
+        name: typeof hit.name === "string" ? hit.name : "",
+        needsSelect: !!hit.needsSelect,
+      };
+    },
+    async titleButton(kind, right, top, dpi, signal) {
+      const reply = await ask(
+        {
+          self: process.pid,
+          titleButton: true,
+          kind,
+          right: Math.round(right),
+          top: Math.round(top),
+          dpi: Math.round(dpi || 96),
+        },
+        signal,
+      );
+      const hit = reply?.titleButton;
+      if (
+        signal?.aborted ||
+        !hit ||
+        !Number.isFinite(hit.x) ||
+        !Number.isFinite(hit.y)
+      )
+        return null;
+      return { x: hit.x, y: hit.y };
+    },
+    async tabClose(target, signal) {
+      const reply = await ask(
+        {
+          self: process.pid,
+          tabClose: true,
+          ...(typeof target === "string" && target.trim()
+            ? { target: target.trim() }
+            : {}),
+        },
+        signal,
+      );
+      const hit = reply?.tabClose;
+      if (
+        signal?.aborted ||
+        !hit ||
+        !Number.isFinite(hit.x) ||
+        !Number.isFinite(hit.y)
+      )
+        return null;
+      return {
+        x: hit.x,
+        y: hit.y,
+        name: typeof hit.name === "string" ? hit.name : "",
+        needsSelect: !!hit.needsSelect,
+      };
     },
     // Only use an already running helper. A failed probe is final.
     probe(request, signal) {

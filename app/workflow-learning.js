@@ -67,6 +67,8 @@ class WorkflowLesson {
         return "type " + this.field("text");
       case "click":
         return "click " + this.field("control");
+      case "new_tab":
+        return "new tab";
       case "press":
         return shortcuts.get(step.text);
       case "open": {

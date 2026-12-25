@@ -190,6 +190,25 @@ test("Gemini audio keeps its initial control lookup local and skips idle video",
   assert.equal(results(ws)[0].response.output, "Executed\nupdated controls");
 });
 
+test("Gemini Live preaims cursor on live speech transcripts without clicking", async (t) => {
+  const aimed = [];
+  const { bot, actions } = setup(t, "gemini", {
+    preaim: (step) => aimed.push(step),
+  });
+  const ws = await start(bot);
+  bot.audio(Buffer.alloc(640));
+  await flush();
+  ws.message({
+    serverContent: { inputTranscription: { text: "Open VS Code" } },
+  });
+  await flush();
+  assert.deepEqual(actions, []);
+  if (process.platform === "win32") {
+    assert.equal(aimed.length, 1);
+    assert.equal(aimed[0].action, "open");
+  }
+});
+
 test("a spoken answer cannot use an old monitor, even with identical pixels", async (t) => {
   let version = 1;
   const { bot, actions, errors } = setup(t, "gemini", {
@@ -207,6 +226,212 @@ test("a spoken answer cannot use an old monitor, even with identical pixels", as
   assert.deepEqual(actions, []);
   assert.match(errors.at(-1), /target changed/i);
 });
+
+test(
+  "locally verified close skips extra screenshot while unverified close refreshes view",
+  { skip: process.platform !== "win32" },
+  async (t) => {
+    let frames = 0;
+    let reply = "Clicked Close on Grok Bot and closed it.";
+    const { bot, answers } = setup(t, "gemini", {
+      observe: async () => "",
+      frame: async () => {
+        frames++;
+        return red;
+      },
+      bind: () => async () => reply,
+      act: assert.fail,
+    });
+    const ws = await start(bot);
+    bot.audio(Buffer.alloc(640));
+    await flush();
+    ws.message({ voiceActivity: { type: "ACTIVITY_END" } });
+    const beforeVerified = frames;
+    ws.message({
+      toolCall: {
+        functionCalls: [
+          {
+            id: "c1",
+            name: "desktop",
+            args: {
+              steps: [{ action: "close", text: "Grok Bot", effect: "none" }],
+            },
+          },
+        ],
+      },
+    });
+    await flush();
+    assert.equal(frames, beforeVerified);
+    assert.match(answers.at(-1), /closed it/i);
+
+    // Unverified / still-open close must still capture a fresh frame for Gemini.
+    reply =
+      "Clicked Close on Notepad, but its window is still open (it may be asking to save or confirm).";
+    bot.audio(Buffer.alloc(640));
+    await flush();
+    ws.message({ voiceActivity: { type: "ACTIVITY_END" } });
+    const beforeUnverified = frames;
+    ws.message({
+      toolCall: {
+        functionCalls: [
+          {
+            id: "c2",
+            name: "desktop",
+            args: {
+              steps: [{ action: "close", text: "Notepad", effect: "none" }],
+            },
+          },
+        ],
+      },
+    });
+    await flush();
+    assert.ok(frames > beforeUnverified);
+  },
+);
+
+test(
+  "compound request with new_tab continues to next screenshot instead of ending early",
+  { skip: process.platform !== "win32" },
+  async (t) => {
+    let frames = 0;
+    const { bot, answers } = setup(t, "gemini", {
+      observe: async () => "",
+      frame: async () => {
+        frames++;
+        return red;
+      },
+      bind: () => async () => "Visually clicked New Tab in the active window.",
+      act: assert.fail,
+    });
+    const ws = await start(bot);
+    bot.audio(Buffer.alloc(640));
+    await flush();
+    ws.message({
+      serverContent: {
+        inputTranscription: { text: "Open new tab and go to Gmail" },
+      },
+    });
+    ws.message({ voiceActivity: { type: "ACTIVITY_END" } });
+    const beforeCall = frames;
+    const callsBefore = ws.sent.length;
+    ws.message({
+      toolCall: {
+        functionCalls: [
+          {
+            id: "nt1",
+            name: "desktop",
+            args: { steps: [{ action: "new_tab", effect: "none" }] },
+          },
+        ],
+      },
+    });
+    await flush();
+    assert.ok(frames > beforeCall, "should capture fresh frame for next step");
+    assert.equal(answers.length, 0, "should not end the turn after step 1");
+    assert.ok(
+      ws.sent.length > callsBefore + 1,
+      "should send next-step screen turn to Gemini",
+    );
+  },
+);
+
+test(
+  "semantic intent guard refuses close when the user asked to minimise/minimize",
+  { skip: process.platform !== "win32" },
+  async (t) => {
+    let acted = false;
+    const { bot, errors } = setup(t, "gemini", {
+      observe: async () => "",
+      bind: () => async () => {
+        acted = true;
+        return "closed";
+      },
+      act: assert.fail,
+    });
+    const ws = await start(bot);
+    bot.audio(Buffer.alloc(640));
+    await flush();
+    ws.message({
+      serverContent: {
+        inputTranscription: { text: "Minimise Brave browser" },
+      },
+    });
+    ws.message({ voiceActivity: { type: "ACTIVITY_END" } });
+    ws.message({
+      toolCall: {
+        functionCalls: [
+          {
+            id: "bad-close",
+            name: "desktop",
+            args: {
+              steps: [{ action: "close", text: "Brave", effect: "none" }],
+            },
+          },
+        ],
+      },
+    });
+    await flush();
+    assert.equal(acted, false);
+    assert.match(errors.at(-1), /never to close/i);
+  },
+);
+
+test(
+  "Gemini Live fast-path executes standalone minimize locally without waiting for cloud tool call",
+  { skip: process.platform !== "win32" },
+  async (t) => {
+    const localCalls = [];
+    const { bot, answers } = setup(t, "gemini", {
+      act: async (steps, localOnly) => {
+        localCalls.push({ steps, localOnly });
+        return "Done";
+      },
+    });
+    const ws = await start(bot);
+    bot.audio(Buffer.alloc(640));
+    await flush();
+    ws.message({
+      serverContent: { inputTranscription: { text: "Minimize window" } },
+    });
+    await flush();
+    assert.equal(localCalls.length, 0);
+    await new Promise((r) => setTimeout(r, 230));
+    await flush();
+    assert.equal(localCalls.length, 1);
+    assert.equal(localCalls[0].localOnly, true);
+    assert.deepEqual(localCalls[0].steps, [
+      { action: "window_action", text: "minimize" },
+    ]);
+    assert.equal(answers.at(-1), "Done");
+  },
+);
+
+test(
+  "Gemini Live fast-path cancels on compound speech or Stop before acting",
+  { skip: process.platform !== "win32" },
+  async (t) => {
+    const localCalls = [];
+    const { bot } = setup(t, "gemini", {
+      act: async (steps, localOnly) => {
+        localCalls.push({ steps, localOnly });
+        return "Done";
+      },
+    });
+    const ws = await start(bot);
+    bot.audio(Buffer.alloc(640));
+    await flush();
+    ws.message({
+      serverContent: { inputTranscription: { text: "Open new tab" } },
+    });
+    await flush();
+    ws.message({
+      serverContent: { inputTranscription: { text: " and go to example.com" } },
+    });
+    await new Promise((r) => setTimeout(r, 260));
+    await flush();
+    assert.equal(localCalls.length, 0);
+  },
+);
 
 test("a spoken Gemini click stays bound to the request even as live video changes", async (t) => {
   const { Guard } = require("../app/controls/guard");
@@ -254,18 +479,79 @@ test("a spoken Gemini click stays bound to the request even as live video change
     ws.message({ toolCall: { functionCalls: [{ ...call, args: { steps } }] } });
     await flush();
     assert.deepEqual(clicks, moved ? [] : [blue]);
-    assert.deepEqual(
-      observed,
-      moved
-        ? [[blue, false]]
-        : [
-            [blue, false],
-            [red, true],
-          ],
-    );
-    if (moved) assert.match(errors[0], /target changed/);
-    else assert.deepEqual(errors, []);
+    assert.deepEqual(observed, [
+      [blue, false],
+      [red, true],
+    ]);
+    assert.deepEqual(errors, []);
+    if (moved)
+      assert.match(
+        results(ws)[0].response.output,
+        /screen changed before this step ran/i,
+      );
   }
+});
+
+test("Gemini Live auto-retries stale targets twice, then pauses", async (t) => {
+  const step = { action: "click", x: 500, y: 300, effect: "none" };
+  const { bot, errors } = setup(t, "gemini", {
+    observe: async () => "",
+    bind: () => async () => {
+      throw Error("Paused · The target changed. Ask again.");
+    },
+    act: assert.fail,
+  });
+  const ws = await start(bot);
+  bot.audio(Buffer.alloc(640));
+  await flush();
+  ws.message({ voiceActivity: { type: "ACTIVITY_END" } });
+  const sendCall = (id) =>
+    ws.message({
+      toolCall: {
+        functionCalls: [{ id, name: "desktop", args: { steps: [step] } }],
+      },
+    });
+  sendCall("r1");
+  await flush();
+  assert.deepEqual(errors, []);
+  assert.match(
+    results(ws).at(-1).response.output,
+    /screen changed before this step ran/i,
+  );
+  sendCall("r2");
+  await flush();
+  assert.deepEqual(errors, []);
+  assert.match(
+    results(ws).at(-1).response.output,
+    /screen changed before this step ran/i,
+  );
+  sendCall("r3");
+  await flush();
+  assert.match(errors.at(-1), /target changed/i);
+});
+
+test("Gemini Live never auto-retries a stale target after user approval", async (t) => {
+  const step = { action: "click", x: 500, y: 300, effect: "none" };
+  const { bot, errors } = setup(t, "gemini", {
+    observe: async () => "",
+    bind: () => async () => {
+      const err = Error("Paused · The target changed. Ask again.");
+      err.answered = true;
+      throw err;
+    },
+    act: assert.fail,
+  });
+  const ws = await start(bot);
+  bot.audio(Buffer.alloc(640));
+  await flush();
+  ws.message({ voiceActivity: { type: "ACTIVITY_END" } });
+  ws.message({
+    toolCall: {
+      functionCalls: [{ id: "r4", name: "desktop", args: { steps: [step] } }],
+    },
+  });
+  await flush();
+  assert.match(errors.at(-1), /target changed/i);
 });
 
 test("stale Gemini calls cannot act or finish a typed request during its control lookup", async (t) => {
@@ -846,47 +1132,55 @@ test("Google transcript fragments constrain the call like one transcript", async
       );
   }
 });
-test("an exact new tab transcript permits one open shortcut and preserves review", async (t) => {
-  for (const [provider, effect] of [
-    ["gemini", "none"],
-    ["routerlive", "delete"],
-  ]) {
-    const { bot, actions, answers } = setup(t, provider);
-    await start(bot);
-    bot.audio(Buffer.alloc(bot.direct ? 640 : 960));
-    await flush();
-    for (const transcript of bot.direct
-      ? ["Open a", " new tab."]
-      : ["New tab."])
-      await bot.receive({ spoken: true, transcript });
-    assert.deepEqual(actions, []);
-    const close = { action: "press", text: "primary+w", effect };
-    const proposal = { ...call, args: { steps: [close, { ...close }] } };
-    await bot.receive({ calls: [proposal, { ...call, id: "two" }] });
-    await bot.receive({ calls: [{ ...proposal, id: "later" }] });
-    const open = { action: "press", text: "primary+t" };
-    if (effect !== "none") open.effect = effect;
-    assert.deepEqual(actions, [[open]]);
-    assert.deepEqual(answers, ["Done"]);
-  }
-});
+test(
+  "an exact new tab transcript permits one open shortcut and preserves review",
+  { skip: process.platform === "win32" },
+  async (t) => {
+    for (const [provider, effect] of [
+      ["gemini", "none"],
+      ["routerlive", "delete"],
+    ]) {
+      const { bot, actions, answers } = setup(t, provider);
+      await start(bot);
+      bot.audio(Buffer.alloc(bot.direct ? 640 : 960));
+      await flush();
+      for (const transcript of bot.direct
+        ? ["Open a", " new tab."]
+        : ["New tab."])
+        await bot.receive({ spoken: true, transcript });
+      assert.deepEqual(actions, []);
+      const close = { action: "press", text: "primary+w", effect };
+      const proposal = { ...call, args: { steps: [close, { ...close }] } };
+      await bot.receive({ calls: [proposal, { ...call, id: "two" }] });
+      await bot.receive({ calls: [{ ...proposal, id: "later" }] });
+      const open = { action: "press", text: "primary+t" };
+      if (effect !== "none") open.effect = effect;
+      assert.deepEqual(actions, [[open]]);
+      assert.deepEqual(answers, ["Done"]);
+    }
+  },
+);
 
-test("a different action or invalid later step cannot open a tab", async (t) => {
-  const open = { action: "press", text: "primary+t", effect: "none" };
-  for (const [steps, error] of [
-    [[{ action: "click", x: 10, y: 20, effect: "none" }], /did not match/],
-    [[open, { ...open, effect: "unknown" }], /invalid response/],
-  ]) {
-    const { bot, actions } = setup(t);
-    await start(bot);
-    await bot.ask("Open new tab");
-    await assert.rejects(
-      bot.receive({ calls: [{ ...call, args: { steps } }] }),
-      error,
-    );
-    assert.deepEqual(actions, []);
-  }
-});
+test(
+  "a different action or invalid later step cannot open a tab",
+  { skip: process.platform === "win32" },
+  async (t) => {
+    const open = { action: "press", text: "primary+t", effect: "none" };
+    for (const [steps, error] of [
+      [[{ action: "click", x: 10, y: 20, effect: "none" }], /did not match/],
+      [[open, { ...open, effect: "unknown" }], /invalid response/],
+    ]) {
+      const { bot, actions } = setup(t);
+      await start(bot);
+      await bot.ask("Open new tab");
+      await assert.rejects(
+        bot.receive({ calls: [{ ...call, args: { steps } }] }),
+        error,
+      );
+      assert.deepEqual(actions, []);
+    }
+  },
+);
 
 test("a longer, negative or dictated request is not a new tab shortcut", async (t) => {
   for (const fragments of [

@@ -301,6 +301,331 @@ public sealed class ActiveWindow {
     }
   }
 
+  public static Dictionary<string, object> TitleBarButton(int self, string kind, int right, int top, int dpi) {
+    if (SetThreadDpiAwarenessContext(new IntPtr(-4)) == IntPtr.Zero) return null;
+    IntPtr handle = GetForegroundWindow();
+    int owner;
+    GetWindowThreadProcessId(handle, out owner);
+    if (self <= 0 || owner <= 0 || owner == self || !IsWindowVisible(handle) || IsIconic(handle))
+      return null;
+    string want = (kind ?? "").Trim().ToLowerInvariant();
+    if (want != "close" && want != "minimize" && want != "maximize" && want != "restore")
+      return null;
+    double scale = (dpi > 0 ? dpi : 96) / 96.0;
+    int stripH = (int)Math.Round(80 * scale);
+    int stripW = (int)Math.Round(280 * scale);
+    var root = AutomationElement.FromHandle(handle);
+    var btnCond = new PropertyCondition(
+      AutomationElement.ControlTypeProperty,
+      ControlType.Button
+    );
+    var cache = new CacheRequest();
+    cache.Add(AutomationElement.NameProperty);
+    cache.Add(AutomationElement.BoundingRectangleProperty);
+    cache.Add(AutomationElement.IsOffscreenProperty);
+    using (cache.Activate()) {
+      var btns = root.FindAll(TreeScope.Descendants, btnCond);
+      AutomationElement best = null;
+      double bestRight = double.NegativeInfinity;
+      foreach (AutomationElement btn in btns) {
+        string name = (btn.Cached.Name ?? "").Trim().ToLowerInvariant();
+        bool match =
+          (want == "close" && (name == "close" || name == "close window")) ||
+          (want == "minimize" && name == "minimize") ||
+          (want == "maximize" && name == "maximize") ||
+          (want == "restore" && (name == "restore" || name == "restore down"));
+        if (!match) continue;
+        var rect = btn.Cached.BoundingRectangle;
+        if (rect.IsEmpty || rect.Width <= 0 || rect.Height <= 0 || btn.Cached.IsOffscreen)
+          continue;
+        double cx = rect.X + rect.Width / 2;
+        double cy = rect.Y + rect.Height / 2;
+        if (cx < right - stripW || cx > right + 4 || cy < top - 4 || cy > top + stripH)
+          continue;
+        if (rect.X + rect.Width > bestRight) {
+          bestRight = rect.X + rect.Width;
+          best = btn;
+        }
+      }
+      if (best != null) {
+        var r = best.Cached.BoundingRectangle;
+        return new Dictionary<string, object> {
+          { "x", (int)Math.Floor(r.X + r.Width / 2) },
+          { "y", (int)Math.Floor(r.Y + r.Height / 2) }
+        };
+      }
+    }
+    return null;
+  }
+
+  [DllImport("user32.dll")] static extern IntPtr FindWindow(string cls, string name);
+
+  static string NormalizeTaskbarName(string raw) {
+    string s = (raw ?? "").Trim();
+    if (s.EndsWith(" pinned", StringComparison.OrdinalIgnoreCase))
+      s = s.Substring(0, s.Length - 7).Trim();
+    int dash = s.IndexOf(" - ", StringComparison.Ordinal);
+    if (dash > 0) {
+      string tail = s.Substring(dash + 3).ToLowerInvariant();
+      if (tail.Contains("running window")) s = s.Substring(0, dash).Trim();
+    }
+    return s;
+  }
+
+  static string CollapseToken(string raw) {
+    var sb = new StringBuilder();
+    foreach (char ch in (raw ?? "").ToLowerInvariant())
+      if (char.IsLetterOrDigit(ch)) sb.Append(ch);
+    return sb.ToString();
+  }
+
+  public static Dictionary<string, object> TaskbarButton(string query) {
+    if (SetThreadDpiAwarenessContext(new IntPtr(-4)) == IntPtr.Zero) return null;
+    string q = (query ?? "").Trim().ToLowerInvariant();
+    if (string.IsNullOrEmpty(q)) return null;
+    IntPtr tray = FindWindow("Shell_TrayWnd", null);
+    if (tray == IntPtr.Zero || !IsWindowVisible(tray)) return null;
+    var root = AutomationElement.FromHandle(tray);
+    var btnCond = new PropertyCondition(
+      AutomationElement.ControlTypeProperty,
+      ControlType.Button
+    );
+    var cache = new CacheRequest();
+    cache.Add(AutomationElement.NameProperty);
+    cache.Add(AutomationElement.BoundingRectangleProperty);
+    cache.Add(AutomationElement.IsOffscreenProperty);
+    string qCollapse = CollapseToken(q);
+    // Strict alias table only for well-known canonical names (never substitute unrelated apps).
+    string[] aliases = new string[0];
+    if (qCollapse == "vscode" || qCollapse == "code") aliases = new[] { "visualstudiocode", "vscode" };
+    else if (qCollapse == "files" || qCollapse == "explorer") aliases = new[] { "fileexplorer" };
+    else if (qCollapse == "brave" || qCollapse == "bravebrowser") aliases = new[] { "brave", "bravebrowser" };
+    else if (qCollapse == "chrome" || qCollapse == "googlechrome") aliases = new[] { "googlechrome", "chrome" };
+    else if (qCollapse == "edge" || qCollapse == "microsoftedge") aliases = new[] { "microsoftedge", "edge" };
+    else if (qCollapse == "terminal" || qCollapse == "windowsterminal") aliases = new[] { "terminal", "windowsterminal" };
+    else if (qCollapse == "grokbot") aliases = new[] { "grokbot" };
+    else if (qCollapse == "teams") aliases = new[] { "microsoftteams", "teams" };
+
+    using (cache.Activate()) {
+      var btns = root.FindAll(TreeScope.Descendants, btnCond);
+      foreach (AutomationElement btn in btns) {
+        if (btn.Cached.IsOffscreen) continue;
+        var r = btn.Cached.BoundingRectangle;
+        if (r.IsEmpty || r.Width <= 0 || r.Height <= 0) continue;
+        string raw = (btn.Cached.Name ?? "").Trim();
+        if (string.IsNullOrEmpty(raw)) continue;
+        if (q == "__start__" && raw.Equals("Start", StringComparison.OrdinalIgnoreCase)) {
+          return new Dictionary<string, object> {
+            { "x", (int)Math.Floor(r.X + r.Width / 2) },
+            { "y", (int)Math.Floor(r.Y + r.Height / 2) },
+            { "name", raw },
+            { "running", false }
+          };
+        }
+        if (q == "__search__" && raw.Equals("Search", StringComparison.OrdinalIgnoreCase)) {
+          return new Dictionary<string, object> {
+            { "x", (int)Math.Floor(r.X + r.Width / 2) },
+            { "y", (int)Math.Floor(r.Y + r.Height / 2) },
+            { "name", raw },
+            { "running", false }
+          };
+        }
+        if (q.StartsWith("__")) continue;
+        string clean = NormalizeTaskbarName(raw);
+        string cleanCollapse = CollapseToken(clean);
+        bool match =
+          clean.Equals(q, StringComparison.OrdinalIgnoreCase) ||
+          (!string.IsNullOrEmpty(qCollapse) && cleanCollapse == qCollapse);
+        if (!match && aliases.Length > 0) {
+          foreach (string a in aliases)
+            if (cleanCollapse == a) { match = true; break; }
+        }
+        if (!match) continue;
+        bool running = raw.IndexOf("running window", StringComparison.OrdinalIgnoreCase) >= 0;
+        return new Dictionary<string, object> {
+          { "x", (int)Math.Floor(r.X + r.Width / 2) },
+          { "y", (int)Math.Floor(r.Y + r.Height / 2) },
+          { "name", clean },
+          { "running", running }
+        };
+      }
+    }
+    return null;
+  }
+
+  public static Dictionary<string, object> ResolveAction(int self, string action, int right, int top, int dpi, string target = null) {
+    if (SetThreadDpiAwarenessContext(new IntPtr(-4)) == IntPtr.Zero) return null;
+    string want = (action ?? "").Trim().ToLowerInvariant();
+    if (want == "close_tab") return ActiveTabClose(self, target);
+    if (want == "close" || want == "minimize" || want == "maximize" || want == "restore")
+      return TitleBarButton(self, want, right, top, dpi);
+    if (want != "new_tab" && want != "back" && want != "forward" && want != "reload")
+      return null;
+    IntPtr handle = GetForegroundWindow();
+    int owner;
+    GetWindowThreadProcessId(handle, out owner);
+    if (self <= 0 || owner <= 0 || owner == self || !IsWindowVisible(handle) || IsIconic(handle))
+      return null;
+    double scale = (dpi > 0 ? dpi : 96) / 96.0;
+    // Limit chrome search to the top tab/toolbar strip so page buttons never match.
+    int maxStripY = top + (int)Math.Round(150 * scale);
+    var root = AutomationElement.FromHandle(handle);
+    var btnCond = new PropertyCondition(
+      AutomationElement.ControlTypeProperty,
+      ControlType.Button
+    );
+    var cache = new CacheRequest();
+    cache.Add(AutomationElement.NameProperty);
+    cache.Add(AutomationElement.BoundingRectangleProperty);
+    cache.Add(AutomationElement.IsOffscreenProperty);
+    cache.Add(AutomationElement.IsEnabledProperty);
+    using (cache.Activate()) {
+      var btns = root.FindAll(TreeScope.Descendants, btnCond);
+      foreach (AutomationElement btn in btns) {
+        if (btn.Cached.IsOffscreen || !btn.Cached.IsEnabled) continue;
+        var r = btn.Cached.BoundingRectangle;
+        if (r.IsEmpty || r.Width <= 0 || r.Height <= 0) continue;
+        double cy = r.Y + r.Height / 2;
+        if (cy < top - 4 || cy > maxStripY) continue;
+        string name = (btn.Cached.Name ?? "").Trim().ToLowerInvariant();
+        bool match = false;
+        if (want == "new_tab") {
+          match =
+            name == "new tab" ||
+            name == "open a new tab" ||
+            name == "open new tab" ||
+            name == "add tab" ||
+            name == "add new tab" ||
+            name == "create new tab" ||
+            name == "+" ||
+            name.StartsWith("new tab (") ||
+            name.StartsWith("new tab -");
+        } else if (want == "back") {
+          match = name == "back" || name == "go back" || name.StartsWith("click to go back");
+        } else if (want == "forward") {
+          match = name == "forward" || name == "go forward" || name.StartsWith("click to go forward");
+        } else if (want == "reload") {
+          match =
+            name == "reload" ||
+            name == "refresh" ||
+            name == "reload this page" ||
+            name == "refresh this page" ||
+            name.StartsWith("reload ");
+        }
+        if (!match) continue;
+        return new Dictionary<string, object> {
+          { "x", (int)Math.Floor(r.X + r.Width / 2) },
+          { "y", (int)Math.Floor(r.Y + r.Height / 2) },
+          { "name", btn.Cached.Name ?? "" }
+        };
+      }
+    }
+    return null;
+  }
+
+  static int TabIndex(string target, int count) {
+    if (count <= 0) return -1;
+    string t = (target ?? "").Trim().ToLowerInvariant();
+    if (t == "first" || t == "1" || t == "1st") return 0;
+    if (t == "second" || t == "2" || t == "2nd") return 1;
+    if (t == "third" || t == "3" || t == "3rd") return 2;
+    if (t == "fourth" || t == "4" || t == "4th") return 3;
+    if (t == "fifth" || t == "5" || t == "5th") return 4;
+    if (t == "sixth" || t == "6" || t == "6th") return 5;
+    if (t == "seventh" || t == "7" || t == "7th") return 6;
+    if (t == "eighth" || t == "8" || t == "8th") return 7;
+    if (t == "ninth" || t == "9" || t == "9th") return 8;
+    if (t == "last") return count - 1;
+    int num;
+    if (int.TryParse(t, out num) && num >= 1 && num <= count) return num - 1;
+    return -1;
+  }
+
+  public static Dictionary<string, object> ActiveTabClose(int self, string target = null) {
+    if (SetThreadDpiAwarenessContext(new IntPtr(-4)) == IntPtr.Zero) return null;
+    IntPtr handle = GetForegroundWindow();
+    int owner;
+    GetWindowThreadProcessId(handle, out owner);
+    if (self <= 0 || owner <= 0 || owner == self || !IsWindowVisible(handle) || IsIconic(handle))
+      return null;
+    var root = AutomationElement.FromHandle(handle);
+    var tabCond = new PropertyCondition(
+      AutomationElement.ControlTypeProperty,
+      ControlType.TabItem
+    );
+    var rawTabs = root.FindAll(TreeScope.Descendants, tabCond);
+    var visibleTabs = new List<AutomationElement>();
+    foreach (AutomationElement t in rawTabs) {
+      var tr = t.Current.BoundingRectangle;
+      if (!tr.IsEmpty && tr.Width > 0 && tr.Height > 0 && !t.Current.IsOffscreen)
+        visibleTabs.Add(t);
+    }
+    if (visibleTabs.Count == 0) return null;
+    // Sort tabs left-to-right so "first", "second", "last" match visual order.
+    visibleTabs.Sort((a, b) => a.Current.BoundingRectangle.X.CompareTo(b.Current.BoundingRectangle.X));
+
+    string q = (target ?? "").Trim().ToLowerInvariant();
+    bool wantActive = string.IsNullOrEmpty(q) || q == "current" || q == "active" || q == "this";
+    AutomationElement chosen = null;
+    if (wantActive) {
+      foreach (AutomationElement t in visibleTabs) {
+        object pat;
+        if (!t.TryGetCurrentPattern(SelectionItemPattern.Pattern, out pat)) continue;
+        if (((SelectionItemPattern)pat).Current.IsSelected) { chosen = t; break; }
+      }
+    } else {
+      int idx = TabIndex(q, visibleTabs.Count);
+      if (idx >= 0 && idx < visibleTabs.Count) {
+        chosen = visibleTabs[idx];
+      } else {
+        // Match by visible tab title keyword (e.g. "youtube", "github").
+        foreach (AutomationElement t in visibleTabs) {
+          string nm = (t.Current.Name ?? "").ToLowerInvariant();
+          if (nm.Contains(q)) { chosen = t; break; }
+        }
+      }
+    }
+    if (chosen == null) return null;
+
+    var btnCond = new PropertyCondition(
+      AutomationElement.ControlTypeProperty,
+      ControlType.Button
+    );
+    var btnCache = new CacheRequest();
+    btnCache.Add(AutomationElement.NameProperty);
+    btnCache.Add(AutomationElement.BoundingRectangleProperty);
+    btnCache.Add(AutomationElement.IsOffscreenProperty);
+    using (btnCache.Activate()) {
+      var btns = chosen.FindAll(TreeScope.Descendants, btnCond);
+      foreach (AutomationElement btn in btns) {
+        string name = btn.Cached.Name ?? "";
+        if (name.IndexOf("close", StringComparison.OrdinalIgnoreCase) < 0) continue;
+        var rect = btn.Cached.BoundingRectangle;
+        if (!rect.IsEmpty && rect.Width > 0 && rect.Height > 0 && !btn.Cached.IsOffscreen) {
+          return new Dictionary<string, object> {
+            { "x", (int)Math.Floor(rect.X + rect.Width / 2) },
+            { "y", (int)Math.Floor(rect.Y + rect.Height / 2) },
+            { "name", chosen.Current.Name ?? "" }
+          };
+        }
+      }
+    }
+    // Background tabs may hide their Close button until activated.
+    // Return the tab center so Opensky can click to select it first, then close it.
+    if (!wantActive) {
+      var cr = chosen.Current.BoundingRectangle;
+      if (!cr.IsEmpty && cr.Width > 0 && cr.Height > 0) {
+        return new Dictionary<string, object> {
+          { "x", (int)Math.Floor(cr.X + cr.Width / 2) },
+          { "y", (int)Math.Floor(cr.Y + cr.Height / 2) },
+          { "name", chosen.Current.Name ?? "" },
+          { "needsSelect", true }
+        };
+      }
+    }
+    return null;
+  }
+
   public bool Press() {
     object pattern;
     if (target == null || controls.Count != 1 || controls[0].role != "button" ||
@@ -358,7 +683,33 @@ public static class Helper {
       var window = Get(request, "window") as string;
       var reply = new Dictionary<string, object> { { "id", Get(request, "id") }, { "focus", null } };
       try {
-        if (Flag(request, "named") && self != 0) {
+        if (Flag(request, "taskbarButton")) {
+          reply["taskbarButton"] = ActiveWindow.TaskbarButton(
+            Get(request, "query") as string
+          );
+        } else if (Flag(request, "resolveAction") && self != 0) {
+          reply["resolveAction"] = ActiveWindow.ResolveAction(
+            self,
+            Get(request, "action") as string,
+            Number(request, "right"),
+            Number(request, "top"),
+            Number(request, "dpi"),
+            Get(request, "target") as string
+          );
+        } else if (Flag(request, "titleButton") && self != 0) {
+          reply["titleButton"] = ActiveWindow.TitleBarButton(
+            self,
+            Get(request, "kind") as string,
+            Number(request, "right"),
+            Number(request, "top"),
+            Number(request, "dpi")
+          );
+        } else if (Flag(request, "tabClose") && self != 0) {
+          reply["tabClose"] = ActiveWindow.ActiveTabClose(
+            self,
+            Get(request, "target") as string
+          );
+        } else if (Flag(request, "named") && self != 0) {
           // Never cache a previous walk. Only the process is reused.
           var view = new ActiveWindow(self);
           view.Walk(true);

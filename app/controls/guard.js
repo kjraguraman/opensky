@@ -90,8 +90,10 @@ function repeats(attempt, retry) {
   );
 }
 const asClick = ({ x, y }) => ({ action: "click", x, y });
-const stale = () => {
-  throw Error("Paused · The target changed. Ask again.");
+const stale = (answered = false) => {
+  const error = Error("Paused · The target changed. Ask again.");
+  if (answered) error.answered = true;
+  throw error;
 };
 // The same window or control, but its picture changed before anything was sent.
 // `area` is what had to look the same for keys, and `lively` means that the place
@@ -257,6 +259,7 @@ class Guard {
     this.reason = null;
     this.hovered = this.aimed = this.newest = this.newestAt = null;
     this.sights = new Map();
+    this.frameApps = new Map();
     this.unverified = false;
     this.unverifiedClick = false;
     this.unverifiedLaunch = false;
@@ -323,6 +326,7 @@ class Guard {
     this.hovered = this.aimed = this.placed = null;
     this.backgroundWindow = this.backgroundAnchor = null;
     this.sights.clear();
+    this.frameApps.clear();
     this.typed = this.looked = null;
   }
   // How often the person has clicked and pressed a key, and when that was
@@ -494,8 +498,19 @@ class Guard {
   // act on it seconds later, and by then somebody may have chosen another box.
   // Without an answer from that moment, the whole screen has to look the same.
   // `hands` is how often the person had clicked and pressed a key just before.
+  // Remember which foreground app was visible when a frame was captured,
+  // including idle live video frames, without invoking UI Automation.
+  sawApp(frame) {
+    if (!frame || this.frameApps.has(frame)) return;
+    const app = this.front();
+    if (!app?.id) return;
+    this.frameApps.set(frame, app.id);
+    if (this.frameApps.size > 3)
+      this.frameApps.delete(this.frameApps.keys().next().value);
+  }
   saw(frame, hands) {
     const { sights } = this;
+    this.sawApp(frame);
     if (frame) {
       this.newest = frame;
       this.newestAt = hands?.at ?? null;
@@ -514,7 +529,8 @@ class Guard {
   async select(item) {
     this.capture = null;
     const { signal } = this;
-    if ((await this.access.run("matches", item.target)) !== true) stale();
+    if ((await this.access.run("matches", item.target)) !== true)
+      stale(this.answered);
     signal.throwIfAborted();
     const frame = await this.read();
     signal.throwIfAborted();
@@ -618,7 +634,8 @@ class Guard {
       if (request) {
         if (region) stale();
         const { item, step } = target(request, refs);
-        if ((await this.access.run("matches", item.target)) !== true) stale();
+        if ((await this.access.run("matches", item.target)) !== true)
+          stale(this.answered);
         check();
         if (capture.observation !== this.observation) stale();
         // Use the regular click path for review, takeover and postconditions.
@@ -832,15 +849,24 @@ class Guard {
       signal.throwIfAborted();
       await check(true);
       // The question was about this app. Never answer it in another one.
-      if (app && this.front()?.id !== app.id) stale();
+      if (app && this.front()?.id !== app.id) stale(this.answered);
       // It also quoted words from one window, so the key must go to that one.
       if (words && !(await this.inWindow(await typed.window, item))) stale();
       signal.throwIfAborted();
+    }
+    const seenAppId =
+      click && !background && observation?.frame
+        ? this.frameApps.get(observation.frame)
+        : null;
+    if (seenAppId) {
+      const nowApp = this.front();
+      if (nowApp?.id && nowApp.id !== seenAppId) stale(this.answered);
     }
     const before = {
       frame,
       target: item?.target,
       ...(snapped ? { point: snapped } : {}),
+      ...(seenAppId ? { appId: seenAppId } : {}),
     };
     before.place = {
       check,
@@ -876,7 +902,7 @@ class Guard {
           at[what] - seen[what] > +(allowed === own);
         const touched = did("clicks", "click") || did("strokes", "keys");
         area = keyArea(seen, at, touched);
-        if (area === false) stale();
+        if (area === false) stale(this.answered);
         // They can go on to another box that looks the same. If the app doesn't
         // name it, X11 can still tell that they pressed something after Opensky.
         const { placed } = this;
@@ -935,7 +961,8 @@ class Guard {
     // after any cursor movement. Pixels alone are never enough here.
     if (goal) {
       const confirm = async () => {
-        if ((await this.access.run("matches", item.target)) !== true) stale();
+        if ((await this.access.run("matches", item.target)) !== true)
+          stale(this.answered);
         await verify();
         signal.throwIfAborted();
       };
@@ -1045,7 +1072,8 @@ class Guard {
     await watch();
     await this.delay(100);
     await watch();
-    if ((await this.access.run("matches", target)) !== true) stale();
+    if ((await this.access.run("matches", target)) !== true)
+      stale(this.answered);
     await watch();
     const now = await this.read();
     await watch();
@@ -1222,8 +1250,12 @@ class Guard {
     };
   }
   async recheck(before, step) {
-    const { target, frame, unanswered } = before;
+    const { target, frame, unanswered, appId } = before;
     const { signal } = this;
+    if (appId) {
+      const nowApp = this.front();
+      if (nowApp?.id && nowApp.id !== appId) stale(this.answered);
+    }
     if (before.verify) await before.verify();
     const same =
       target &&
@@ -1632,6 +1664,7 @@ class Guard {
     this.observation = { frame, map: null, focus: at, at: hands.at };
     // What was seen before this input no longer counts.
     this.sights.clear();
+    this.frameApps.clear();
     if (at) this.sights.set(frame, Promise.resolve(at));
     if (lost && (clicked || !same))
       return (

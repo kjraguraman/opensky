@@ -41,23 +41,76 @@ function drawLine(el, x, y, w, h) {
   el.append(svg);
 }
 // Opensky's own pointer, the peak of its logo. The tip is the exact place. It
-// glides there from where it last was, and dips as it presses.
-let peak;
-function movePointer(step, pixel) {
+// glides there via Web Animations API and acknowledges arrival to main so
+// clicks never fire before the cursor visibly reaches the target.
+let peak,
+  pointerPos,
+  pointerRun = 0;
+const nextFrame = () =>
+  typeof requestAnimationFrame === "function"
+    ? new Promise((r) => requestAnimationFrame(r))
+    : Promise.resolve();
+const reducedMotion = () =>
+  typeof matchMedia === "function" &&
+  matchMedia("(prefers-reduced-motion: reduce)").matches;
+async function movePointer(step, pixel) {
+  const run = ++pointerRun;
   const { x, y } = overlayPoint(step, pixel);
-  const at = `translate(${x}px, ${y}px)`;
+  const target = { x, y };
+  const end = `translate(${x}px, ${y}px)`;
+  let from = pointerPos;
   if (!peak?.isConnected) {
     peak = document.createElement("div");
     peak.innerHTML =
       '<svg viewBox="12 20 102 80"><path d="M18 87 65 29q4-5 7 1l37 57-38-24z"/></svg>';
     peak.className = "pointer";
+    // Start well inside the visible screen so taskbar targets near the bottom
+    // edge have an unmistakable glide and never vanish off-screen.
+    const dx = x > innerWidth * 0.5 ? -160 : 160;
+    const dy = y > innerHeight - 160 ? -220 : 120;
+    from = { x: Math.max(24, x + dx), y: Math.max(24, y + dy) };
     document.body.append(peak);
-    // The first time, it comes up from a little below.
-    peak.style.transform = at + " translate(40px, 60px)";
-    void peak.offsetWidth;
   }
+  const start = from ? `translate(${from.x}px, ${from.y}px)` : end;
+  const dist = from ? Math.hypot(x - from.x, y - from.y) : 0;
+  const duration =
+    reducedMotion() || dist < 4
+      ? 0
+      : Number.isFinite(step.duration)
+        ? step.duration
+        : step.slow
+          ? 700
+          : 200;
+  peak.getAnimations?.().forEach((a) => a.cancel());
   peak.className = step.slow ? "pointer slow" : "pointer";
-  peak.style.transform = at;
+  peak.style.transition = "none";
+  peak.style.transform = start;
+  pointerPos = from || target;
+  if (duration > 0 && typeof peak.animate === "function") {
+    await nextFrame();
+    if (run !== pointerRun || !peak?.isConnected) return;
+    await nextFrame();
+    if (run !== pointerRun || !peak?.isConnected) return;
+    const anim = peak.animate([{ transform: start }, { transform: end }], {
+      duration,
+      easing: "cubic-bezier(0.2, 0.7, 0.3, 1)",
+      fill: "forwards",
+    });
+    try {
+      await anim.finished;
+    } catch {
+      return;
+    }
+    if (run !== pointerRun || !peak?.isConnected) return;
+    peak.style.transform = end;
+    anim.cancel();
+  } else {
+    peak.style.transform = end;
+  }
+  pointerPos = target;
+  await nextFrame();
+  if (run !== pointerRun || !peak?.isConnected) return;
+  if (step.id != null) sky.send("result", step.id, { arrived: true, x, y });
 }
 function tapPointer() {
   if (!peak) return;
@@ -65,7 +118,11 @@ function tapPointer() {
   void peak.offsetWidth;
   peak.classList.add("tap");
 }
-sky.on("clear", () => document.body.replaceChildren());
+sky.on("clear", () => {
+  pointerRun++;
+  pointerPos = null;
+  document.body.replaceChildren();
+});
 sky.on("mark", (s, pixel) => {
   if (s.action === "pointer") return movePointer(s, pixel);
   if (s.action === "tap") return tapPointer();

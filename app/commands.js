@@ -1,6 +1,6 @@
 const { quickCommand, withoutTrailingPunctuation } = require("./languages");
 const { shortcut } = require("./shortcuts");
-const { windowsApps, findWindowsApp } = require("./windows-apps");
+const { windowsApps, findWindowsApp, isValidQuery } = require("./windows-apps");
 const folders = ["desktop", "downloads", "documents", "pictures", "videos"];
 const programs = {
   calendar: ["Calendar", "outlookcal:"],
@@ -201,8 +201,66 @@ function local(input, language, platform = process.platform) {
       if (installed) return { action: "open", text: installed.name };
     }
   }
+  if (platform === "win32") {
+    if (/^(?:open (?:a )?)?new tab$/.test(text)) return { action: "new_tab" };
+    if (/^close (?:(?:the|this|current) |the current )?tab$/.test(text))
+      return { action: "close_tab" };
+    const closeTab =
+      /^close (?:(?:the|this) )?(first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|last|[1-9]|1st|2nd|3rd|[4-9]th) tab$/.exec(
+        text,
+      ) || /^close tab ([1-9])$/.exec(text);
+    if (closeTab) return { action: "close_tab", text: closeTab[1] };
+    if (/^(?:reload|refresh)(?:(?: (?:the|this))? page)?$/.test(text))
+      return { action: "page_action", text: "reload" };
+    const winAction =
+      /^(minimi[sz]e|maximi[sz]e|restore)(?: (?:(?:the|this|current|active|my) )?(.+?))?(?: (?:app|application|window))?$/.exec(
+        text,
+      );
+    if (winAction) {
+      const kind = winAction[1]
+        .replace("minimise", "minimize")
+        .replace("maximise", "maximize");
+      const rawTarget = (winAction[2] || "").trim();
+      if (
+        !rawTarget ||
+        /^(?:the|this|current|active|it|that|window)$/.test(rawTarget)
+      )
+        return { action: "window_action", text: kind };
+      const mapped = appName(rawTarget);
+      if (
+        !/^(?:all|everything|tab|page|opensky|electron)$/.test(mapped) &&
+        (appNames.includes(mapped) || findWindowsApp(rawTarget))
+      ) {
+        const installed = findWindowsApp(rawTarget);
+        return {
+          action: "window_action",
+          text: kind,
+          target: installed ? installed.name : mapped,
+        };
+      }
+    }
+  }
   const step = shortcut(text, platform);
   if (step) return step;
+  if (platform === "win32") {
+    const close =
+      /^(?:close|quit|exit) (?:(?:my|the) )?([a-z0-9][a-z0-9 ._-]*?)(?: (?:app|application))?$/.exec(
+        text,
+      );
+    if (close) {
+      const raw = close[1].trim();
+      const name = appName(raw);
+      if (
+        !/^(?:it|this|that|tab|window|app|program|page|all|everything|opensky|electron|explorer)$/.test(
+          name,
+        ) &&
+        (appNames.includes(name) || findWindowsApp(raw))
+      ) {
+        const installed = findWindowsApp(raw);
+        return { action: "close", text: installed ? installed.name : name };
+      }
+    }
+  }
   // Keep punctuation keys (press primary+.) intact and accept key aliases.
   // Normalize and validate each candidate in order: the raw text, then
   // prefixes stripped with the literal period kept, then the spoken form.
@@ -240,6 +298,7 @@ function navigation(step) {
   return (
     step?.action === "scroll" ||
     step?.action === "open" ||
+    step?.action === "new_tab" ||
     (step?.action === "press" &&
       /^(?:primary\+[0-9tfl=-]|ctrl\+(?:shift\+)?tab|pageup|pagedown|left|right|up|down)$/.test(
         step.text,
@@ -437,6 +496,17 @@ function modelTool(client, zoomInstructions = "") {
   if (!refs && !zoomInstructions && !winApps) return tool;
   const { steps } = tool.parameters.properties;
   const { action, text } = steps.items.properties;
+  const nextActions = [...action.enum];
+  if (winApps) {
+    for (const extra of [
+      "close",
+      "new_tab",
+      "close_tab",
+      "window_action",
+      "page_action",
+    ])
+      if (!nextActions.includes(extra)) nextActions.push(extra);
+  }
   const properties = {
     ...steps.items.properties,
     ...(winApps
@@ -445,11 +515,16 @@ function modelTool(client, zoomInstructions = "") {
             ...text,
             description:
               text.description +
-              ", or any installed Windows Start Menu or Microsoft Store app name",
+              ", or any installed Windows Start Menu or Microsoft Store app name (also for close)",
+          },
+          target: {
+            type: "string",
+            description:
+              "Optional app name for window_action (minimize, maximize, or restore a specific running app window).",
           },
         }
       : {}),
-    action: { ...action, enum: [...action.enum] },
+    action: { ...action, enum: nextActions },
   };
   if (zoomInstructions) properties.action.enum.push("zoom");
   if (refs) {
@@ -476,20 +551,66 @@ function validate(steps) {
     throw new InvalidStepCount(`Expected 1–${maxSteps} actions`);
   for (const s of steps) {
     if (usesReference(s)) throw Error("Unsupported action");
-    if (!s || !actions.includes(s.action))
+    const allowWinAction =
+      process.platform === "win32" &&
+      [
+        "close",
+        "new_tab",
+        "close_tab",
+        "window_action",
+        "page_action",
+      ].includes(s?.action);
+    if (!s || (!actions.includes(s.action) && !allowWinAction))
       throw new InvalidPlan(
         "Unsupported action",
         "Use only the actions that the tool lists.",
       );
     const { action: a, x, y, w, h } = s;
     if (
-      ["open", "type", "press", "label"].includes(a) &&
+      [
+        "open",
+        "close",
+        "window_action",
+        "page_action",
+        "type",
+        "press",
+        "label",
+      ].includes(a) &&
       (typeof s.text !== "string" || !s.text || s.text.length > 5000)
     )
       throw new InvalidPlan(
         "Invalid text",
         "open, type, press and label need text, up to 5000 characters.",
       );
+    if (a === "window_action") {
+      s.text = s.text.trim().toLowerCase();
+      if (!["minimize", "maximize", "restore"].includes(s.text))
+        throw new InvalidPlan(
+          "Unsupported action",
+          "Use minimize, maximize, or restore for window_action.",
+        );
+      if (s.target !== undefined) {
+        if (!isValidQuery(s.target))
+          throw new InvalidPlan(
+            "Invalid target",
+            "Pass a valid running app name as target for window_action.",
+          );
+        s.target = s.target.trim();
+      }
+    }
+    if (a === "page_action") {
+      s.text = s.text.trim().toLowerCase();
+      if (!["back", "forward", "reload"].includes(s.text))
+        throw new InvalidPlan(
+          "Unsupported action",
+          "Use back, forward, or reload for page_action.",
+        );
+    }
+    if (a === "close") {
+      if (!isValidQuery(s.text))
+        throw new UnsupportedCommand("Unsupported app", openHint);
+      s.text = s.text.trim();
+    }
     if (a === "open") {
       const name = appName(s.text);
       if (appNames.includes(name)) s.text = name;

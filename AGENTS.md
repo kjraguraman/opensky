@@ -47,3 +47,7 @@ Use Node.js 24 and npm. On reviewed code, run `node scripts/check-lockfile.js` t
 - For docs, verify links and examples. Run live provider, microphone, screen sharing or real input tests only with explicit consent.
 
 Report the user-visible result, tests run, untested platforms and remaining risks. Leave publishing, access changes, signing and merging to the maintainer unless explicitly authorized. The human submitting a change is responsible for reviewing every line.
+
+## Personal fork handoff
+
+For this personal Windows fork, read [LOCAL_FORK.md](LOCAL_FORK.md) before making changes and update it (status, invariants, test results, open issues, and change log) before finishing every task so any other AI agent can continue seamlessly.

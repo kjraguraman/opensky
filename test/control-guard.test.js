@@ -36,10 +36,12 @@ function setup({
   allow = true,
   press = () => true,
   matches = () => true,
+  front,
   reviewMode,
 } = {}) {
   const events = [];
   const guard = new Guard({
+    ...(front ? { front } : {}),
     bounds: () => bounds,
     access: new Access(
       {
@@ -1232,4 +1234,31 @@ test("guard.before snaps a near-miss coordinate click onto the control while kee
   assert.equal(farBefore.pressed, undefined);
   assert.equal(farBefore.point, undefined);
   assert.equal(farBefore.target, undefined);
+});
+
+test("switching foreground apps after an idle live frame blocks coordinate clicks", async () => {
+  let active = { id: "GrokBot.exe", name: "Grok Bot" };
+  const click = { action: "click", x: 900, y: 100, effect: "none" };
+  const { guard } = setup({
+    front: () => active,
+    snapshot: () => view(),
+    frame: "before",
+    matches: () => true,
+  });
+  guard.sawApp("before");
+  await guard.observe("before", false);
+  // User switches apps before the click reaches guard.before().
+  active = { id: "brave.exe", name: "Brave" };
+  await assert.rejects(guard.before(click, noop), /target changed/i);
+
+  // User switches apps between guard.before() and guard.recheck().
+  active = { id: "GrokBot.exe", name: "Grok Bot" };
+  const before = await guard.before(click, noop);
+  assert.equal(before.appId, "GrokBot.exe");
+  active = { id: "brave.exe", name: "Brave" };
+  await assert.rejects(guard.recheck(before, click), /target changed/i);
+
+  // Staying in the same app succeeds normally.
+  active = { id: "GrokBot.exe", name: "Grok Bot" };
+  await guard.recheck(before, click);
 });
