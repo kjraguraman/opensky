@@ -155,6 +155,54 @@ function hit(items, x, y) {
     ),
   );
 }
+// When a coordinate click lands just outside an interactive control (for
+// example on its border or padding), snap it only if a single control is
+// unambiguously closest within `margin` pixels. Exact hits stay unchanged, and
+// overlapping or neighbouring controls never guess.
+function nearestHit(items, x, y, bounds, { margin = 8, gap = 4 } = {}) {
+  if (
+    !Array.isArray(items) ||
+    !items.length ||
+    !bounds ||
+    !(bounds.width > 0) ||
+    !(bounds.height > 0)
+  )
+    return null;
+  const inside = items.filter(
+    (c) => x >= c.left && y >= c.top && x < c.left + c.w && y < c.top + c.h,
+  );
+  if (inside.length) return only(inside);
+  const px = bounds.x + (x * bounds.width) / 1000;
+  const py = bounds.y + (y * bounds.height) / 1000;
+  const distance = (item) => {
+    const c = item.target?.control;
+    if (!c) return Infinity;
+    const dx =
+      px < c.x ? c.x - px : px >= c.x + c.width ? px - (c.x + c.width - 1) : 0;
+    const dy =
+      py < c.y
+        ? c.y - py
+        : py >= c.y + c.height
+          ? py - (c.y + c.height - 1)
+          : 0;
+    return Math.hypot(dx, dy);
+  };
+  let scored = items
+    .map((item) => ({ item, d: distance(item) }))
+    .filter(({ d }) => d <= margin + gap);
+  let near = scored.filter(({ d }) => d <= margin);
+  if (near.some(({ item }) => item.role !== "listitem")) {
+    near = near.filter(({ item }) => item.role !== "listitem");
+    scored = scored.filter(({ item }) => item.role !== "listitem");
+  }
+  if (!near.length) return null;
+  scored.sort((a, b) => a.d - b.d);
+  const [best, second] = scored;
+  if (best.d > margin) return null;
+  if (second && second.d - best.d < gap) return null;
+  const p = center(best.item);
+  return hit(items, p.x, p.y) === best.item ? best.item : null;
+}
 
 function pointTarget(text, language = "auto", limit = 96) {
   if (typeof text !== "string") return;
@@ -196,6 +244,7 @@ module.exports = {
   focusData,
   hints,
   hit,
+  nearestHit,
   pointTarget,
   findLabel,
   cleanName,

@@ -3,6 +3,7 @@ const {
   controlMap,
   hints,
   hit,
+  nearestHit,
   center,
   pointTarget,
   findLabel,
@@ -710,10 +711,20 @@ class Guard {
     // knows who has the keyboard and the screen changed.
     if (this.unplaced && keys(step) && needsReview(step)) redrawn(step);
     const click = step.action.includes("click");
-    let item =
-      click && step.x != null && observation
-        ? hit(await (observation.map ??= this.map()), step.x, step.y)
-        : null;
+    let item = null,
+      snapped = null;
+    if (click && step.x != null && observation) {
+      const controls = await (observation.map ??= this.map());
+      item = hit(controls, step.x, step.y);
+      if (!item && !capture?.goal && !background && !this.scope?.active) {
+        const near = nearestHit(controls, step.x, step.y, this.bounds());
+        if (near) {
+          item = near;
+          snapped = center(near);
+          step = { ...step, ...snapped };
+        }
+      }
+    }
     signal.throwIfAborted();
     const goal = capture?.goal;
     if (
@@ -826,7 +837,11 @@ class Guard {
       if (words && !(await this.inWindow(await typed.window, item))) stale();
       signal.throwIfAborted();
     }
-    const before = { frame, target: item?.target };
+    const before = {
+      frame,
+      target: item?.target,
+      ...(snapped ? { point: snapped } : {}),
+    };
     before.place = {
       check,
       box: item && { x: item.left, y: item.top, w: item.w, h: item.h },
@@ -995,7 +1010,7 @@ class Guard {
         throw Error(
           "Paused · Couldn’t confirm this button. No second click was sent.",
         );
-      return { pressed: true, hands };
+      return { pressed: true, hands, ...(snapped ? { point: snapped } : {}) };
     }
     return before;
   }

@@ -1611,3 +1611,133 @@ test("a lost answer to a spoken request is asked for again, but noise isn't", as
   assert.deepEqual(bound, [red], "The click belongs to the newer picture");
   assert.deepEqual([missed, answers, errors], [[true], [], []]);
 });
+
+test("Google auto-resumes an idle session after an unexpected disconnect using the saved handle", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { bot, errors } = setup(t);
+  const ws = await start(bot);
+  ws.message({
+    sessionResumptionUpdate: { resumable: true, newHandle: "resume-drop" },
+  });
+  const resumed = Promise.withResolvers();
+  bot.Socket = class extends Socket {
+    constructor(...args) {
+      super(...args);
+      resumed.resolve(this);
+    }
+  };
+  ws.emit("close", 1006);
+  assert.deepEqual(errors, []);
+  const asking = bot.ask("What is on screen?");
+  t.mock.timers.tick(400);
+  const next = await resumed.promise;
+  next.open();
+  assert.equal(next.sent[0].setup.sessionResumption.handle, "resume-drop");
+  next.message({ setupComplete: {} });
+  await asking;
+  assert.equal(next.sent.length, 2);
+  assert.deepEqual(next.sent[1].clientContent.turns[0].parts.at(-1), {
+    text: "What is on screen?",
+  });
+  assert.deepEqual(errors, []);
+});
+
+test("an unexpected mid-turn disconnect pauses without replaying input and resumes cleanly", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { bot, answers, errors, cancelled } = setup(t);
+  const ws = await start(bot);
+  ws.message({
+    sessionResumptionUpdate: { resumable: true, newHandle: "resume-turn" },
+  });
+  await bot.ask("Open settings");
+  const resumed = Promise.withResolvers();
+  bot.Socket = class extends Socket {
+    constructor(...args) {
+      super(...args);
+      resumed.resolve(this);
+    }
+  };
+  ws.emit("close", 1006);
+  assert.equal(bot.turn, null);
+  assert.equal(cancelled(), 1);
+  assert.deepEqual(answers, ["Paused. Ask to continue."]);
+  assert.deepEqual(errors, []);
+  t.mock.timers.tick(400);
+  const next = await resumed.promise;
+  next.open();
+  assert.equal(next.sent[0].setup.sessionResumption.handle, "resume-turn");
+  next.message({ setupComplete: {} });
+  assert.equal(next.sent.length, 1);
+});
+
+test("auto-resume caps repeated drops and never retries auth errors, missing handles, or Stop", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  // Cap at 2 rapid resumes, fail on the 3rd drop.
+  {
+    const { bot, errors } = setup(t);
+    let ws = await start(bot);
+    ws.message({
+      sessionResumptionUpdate: { resumable: true, newHandle: "h1" },
+    });
+    for (let i = 0; i < 2; i++) {
+      const nextP = Promise.withResolvers();
+      bot.Socket = class extends Socket {
+        constructor(...args) {
+          super(...args);
+          nextP.resolve(this);
+        }
+      };
+      ws.emit("close", 1006);
+      t.mock.timers.tick(400);
+      ws = await nextP.promise;
+      ws.open();
+      ws.message({ setupComplete: {} });
+    }
+    assert.deepEqual(errors, []);
+    ws.emit("close", 1006);
+    assert.deepEqual(errors, [
+      "Gemini Live disconnected. Start again to reconnect.",
+    ]);
+  }
+  // Close 1008 fails immediately even with a handle.
+  {
+    const { bot, errors } = setup(t);
+    const ws = await start(bot);
+    ws.message({
+      sessionResumptionUpdate: { resumable: true, newHandle: "h2" },
+    });
+    ws.emit("close", 1008);
+    assert.deepEqual(errors, [
+      "Check your API key and access to " + bot.model + ".",
+    ]);
+  }
+  // Without a handle, disconnect fails immediately.
+  {
+    const { bot, errors } = setup(t);
+    const ws = await start(bot);
+    ws.emit("close", 1006);
+    assert.deepEqual(errors, [
+      "Gemini Live disconnected. Start again to reconnect.",
+    ]);
+  }
+  // Stop during the reconnect delay cancels cleanly without opening a socket.
+  {
+    const { bot, errors } = setup(t);
+    const ws = await start(bot);
+    ws.message({
+      sessionResumptionUpdate: { resumable: true, newHandle: "h3" },
+    });
+    let created = 0;
+    bot.Socket = class extends Socket {
+      constructor(...args) {
+        super(...args);
+        created++;
+      }
+    };
+    ws.emit("close", 1006);
+    bot.close();
+    t.mock.timers.tick(500);
+    assert.equal(created, 0);
+    assert.deepEqual(errors, []);
+  }
+});

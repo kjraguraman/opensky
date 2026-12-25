@@ -150,6 +150,8 @@ class Gemini {
     );
     this.rate = this.wire.rate;
     this.seen = new Set();
+    this.resumes = 0;
+    this.openedAt = null;
   }
   async voiceReady() {
     await this.connect();
@@ -211,6 +213,7 @@ class Gemini {
         switch (error?.code) {
           case "ECONNRESET":
             if (retry && !opened) return retryHandshake();
+            if (this.resumeOnDrop()) return;
             return fail(
               "Gemini Live connection was reset. Check your network and try again.",
             );
@@ -250,6 +253,7 @@ class Gemini {
           const message = googleLocationError(reason?.toString());
           if (message) return fail(this.tr?.(message) ?? message);
         }
+        if (code !== 1008 && code !== 1007 && this.resumeOnDrop()) return;
         fail(
           code === 1008 || code === 1007
             ? "Check your API key and access to " + this.model + "."
@@ -272,6 +276,7 @@ class Gemini {
         if (event.ready && !this.ready) {
           clearTimeout(this.timeout);
           this.ready = true;
+          this.openedAt = performance.now();
           this.finishConnect = null;
           this.screen = new ScreenStream(
             // Whether somebody asked for something, or it's only listening.
@@ -523,8 +528,43 @@ class Gemini {
   renewIfIdle() {
     if (!this.renew || this.turn || this.speaking || this.closed) return;
     this.renew = false;
+    this.resumes = 0;
     this.disconnect();
     this.connect().catch((err) => this.fail(err.message));
+  }
+  // Automatically resume a dropped Google Live session when we have a
+  // resumption handle, capped so repeated drops never loop.
+  resumeOnDrop() {
+    if (!this.direct || !this.ready || !this.handle || this.closed)
+      return false;
+    if (this.openedAt != null && performance.now() - this.openedAt >= 30000)
+      this.resumes = 0;
+    if (this.resumes >= 2) return false;
+    this.resumes++;
+    const active = this.turn;
+    if (active) {
+      active.controller.abort();
+      this.turn = null;
+      clearTimeout(this.timer);
+      this.cancel?.();
+    }
+    this.speaking = false;
+    this.renew = false;
+    this.disconnect();
+    const reconnecting = new Promise((resolve, reject) => {
+      this.finishConnect = resolve;
+      this.resumeTimer = setTimeout(() => {
+        this.resumeTimer = null;
+        if (this.closed || this.connection !== reconnecting) return resolve();
+        this.open(false).then(resolve, reject);
+      }, 400);
+    });
+    this.connection = reconnecting;
+    reconnecting.catch((err) => {
+      if (!this.closed) this.fail(err.message);
+    });
+    if (active) this.done("Paused. Ask to continue.");
+    return true;
   }
   async execute(turn, calls) {
     if (calls.every((c) => this.seen.has(c.id))) return;
@@ -698,6 +738,8 @@ class Gemini {
   }
   disconnect({ keepDeadline = false } = {}) {
     clearTimeout(this.timeout);
+    clearTimeout(this.resumeTimer);
+    this.resumeTimer = null;
     if (!keepDeadline) clearTimeout(this.timer);
     this.screen?.close();
     this.screen = null;
