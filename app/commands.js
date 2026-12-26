@@ -240,6 +240,12 @@ function local(input, language, platform = process.platform) {
       }
     }
   }
+  // A spoken correction replaces only a complete scroll direction.
+  const correction =
+    /^scroll (?:up|down)[,.]? (?:no|sorry|actually|i mean)[,.]? (?:scroll )?(up|down)$/.exec(
+      text,
+    );
+  if (correction) return shortcut("scroll " + correction[1], platform);
   const step = shortcut(text, platform);
   if (step) return step;
   if (platform === "win32") {
@@ -326,7 +332,7 @@ class LocalCommands {
     if (
       previous &&
       this.now() - previous.at < 15000 &&
-      (/^(?:a little more|a bit more|scroll a little more)$/.test(
+      (/^(?:a little more|a bit more|scroll a little more|a tiny bit more|just a little more)$/.test(
         spoken(input),
       ) ||
         (chineseCommands(language) &&
@@ -334,7 +340,12 @@ class LocalCommands {
             input.trim(),
           )))
     )
-      return { action: "scroll", dy: previous.direction * 200 };
+      return {
+        action: "scroll",
+        dy:
+          previous.direction *
+          (spoken(input) === "a tiny bit more" ? 100 : 200),
+      };
     return local(input, language);
   }
   completed(step) {

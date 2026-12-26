@@ -116,7 +116,8 @@ class Access {
     const { signal } = controller;
     const walk =
       (method === "snapshot" && target.named === true && !target.at) ||
-      method === "taskbarButton";
+      method === "taskbarButton" ||
+      method === "startResult";
     const timer = setTimeout(
       () => controller.abort(),
       (walk ? this.namedLimit : undefined) ??

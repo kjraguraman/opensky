@@ -65,9 +65,13 @@ async function main() {
       // Exercise each path with the real server on every host.
       for (const slow of [false, true]) {
         const read = (url, options) => {
-          assert.equal(options.body.get("audio_ctx"), slow ? "1024" : null);
+          assert.equal(
+            options.body.get("audio_ctx"),
+            slow ? (server.shortEnglish ? "896" : "1024") : null,
+          );
           return fetch(url, options);
         };
+        server.shortEnglish = slow && process.platform === "win32";
         usePackagedWhisper(server);
         server.inferenceMs = slow ? 15000 : 50;
         const words = await transcribe(stop, read, signal, "en");

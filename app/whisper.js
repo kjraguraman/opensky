@@ -1,4 +1,5 @@
 const childProcess = require("node:child_process");
+const { availableParallelism } = require("node:os");
 const { randomBytes } = require("node:crypto");
 const { existsSync } = require("node:fs");
 const { createServer } = require("node:net");
@@ -167,11 +168,17 @@ class WhisperServer extends PackagedServer {
     );
   }
   args(port, path) {
+    const threads = Math.max(
+      2,
+      Math.min(8, Math.floor(availableParallelism() / 2)),
+    );
     // Use a relative model path. The server can't open one that contains
     // characters outside the Windows code page, like some account names.
     return [
       ["--host", "127.0.0.1", "--port", String(port)],
       ["--request-path", path, "--model", model],
+      // Reserve CPU for Electron and the active application.
+      this.platform === "win32" ? ["--threads", String(threads)] : [],
     ].flat();
   }
   async warm(url, options) {
@@ -194,6 +201,8 @@ class WhisperServer extends PackagedServer {
     if (!res.ok) throw Error("Whisper returned " + res.status + ".");
     await res.arrayBuffer();
     this.inferenceMs = performance.now() - started;
+    // Keep the short-clip policy stable across fast and slow transcriptions.
+    this.shortEnglish = this.platform === "win32" && this.inferenceMs >= 300;
   }
 }
 module.exports = {

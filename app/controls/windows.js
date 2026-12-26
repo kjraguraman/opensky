@@ -104,6 +104,10 @@ function createAdapter(
 ) {
   function run(method, options) {
     const { window, control, signal, check } = options ?? {};
+    if (method === "startResult")
+      return names
+        ? names.startResult(options.query, signal)
+        : Promise.resolve(null);
     if (method === "taskbarButton")
       return names
         ? names.taskbarButton(options?.query, signal)
@@ -279,6 +283,7 @@ function createAdapter(
     tabClose: (options) => run("tabClose", options),
     titleButton: (options) => run("titleButton", options),
     resolveAction: (options) => run("resolveAction", options),
+    startResult: (options) => run("startResult", options),
     taskbarButton: (options) => run("taskbarButton", options),
     matches: (options) => run("matches", options),
     press: (options) => run("press", options),
@@ -435,6 +440,16 @@ function createKeys(
     async snapshot(signal) {
       const reply = await ask({ self: process.pid, named: true }, signal);
       return signal?.aborted ? null : snapshotData(reply?.view, true);
+    },
+    async startResult(query, signal) {
+      const hit = (
+        await ask({ self: process.pid, startResult: true, query }, signal)
+      )?.startResult;
+      return !signal.aborted &&
+        Number.isFinite(hit?.x) &&
+        Number.isFinite(hit?.y)
+        ? hit
+        : null;
     },
     async taskbarButton(query, signal) {
       if (typeof query !== "string" || !query.trim()) return null;

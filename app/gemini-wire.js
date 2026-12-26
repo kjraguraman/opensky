@@ -91,6 +91,7 @@ function google(key, model, preferences, tool = baseTool) {
         ready: !!e.setupComplete,
         resume: e.sessionResumptionUpdate,
         renew: !!e.goAway,
+        speechEnded: e.voiceActivity?.type === "ACTIVITY_END",
         started: e.voiceActivity?.type === "ACTIVITY_START",
         spoken:
           e.voiceActivity?.type === "ACTIVITY_END" ||

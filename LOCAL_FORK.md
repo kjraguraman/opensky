@@ -88,6 +88,12 @@ Every action should feel **fast**, **visual** (visible blue pointer gliding to a
 
 ## 6. Change Log (newest first)
 
+- Phases 4 and 5 in the My OpenSky checkout. Added Windows speech synthesis and real-time replay, corrected scroll phrasing, faster explicit speech endpoints, Gemini Live Stop handling and packaged Whisper tuning. Verified upstream 0.9.16 voice files are local under ignored vendor/whisper/win-x64. 16/16 real-time replay cases, 20/20 isolated Electron scenarios, both server builds and 1,649 automated tests passed with nine skips. See [reproduction and scope](docs/live-desktop-architecture.md). Personal microphone, live provider and cross-app tests remain open.
+
+- Phases 2 and 3 in the My OpenSky checkout. Added priority Gemini observations, adaptive Windows launch checks, shared live progress and stale-target handling, and directional label pointing. See [architecture and synthetic measurements](docs/live-desktop-architecture.md). npm run check passed 1,646 tests, 9 skipped, 0 failures. Live Windows, microphone and provider latency remain unmeasured.
+
+- Windows live desktop update in the My OpenSky workspace. See [architecture and live checks](docs/live-desktop-architecture.md). Gemini local debounce now follows ACTIVITY_END. Added display recapture, pending action arbitration, shared command checks with typed Realtime and stricter model result verification. npm run check passed 1,636 tests with 9 skipped. Live voice and Windows interaction remain unverified.
+
 - **2026-12-26:** Added terminal-host protection + removed misleading `"call close again with the matching app"` hint in `closeAppVisually()`; created `LOCAL_FORK.md` and linked it from `AGENTS.md`.
 - **2026-12-26:** Added Gemini Live local fast-path (`160–220 ms` debounce) in `app/gemini.js` for standalone safe commands (`open`, `window_action`, `new_tab`, `close_tab`, `page_action`) to eliminate 2–3 s cloud round-trips.
 - **2026-12-26:** Added US/UK `minimize`/`minimise`/`maximize`/`maximise`/`restore` parsing with optional named `target` in `app/commands.js`, semantic close guard in `app/gemini.js`, UIA-only caption clicks + OS state verification in `app/main.js`, and Web Animations API pointer ACK in `app/overlay.js` + `app/main.js` (per ChatGPT architecture review).

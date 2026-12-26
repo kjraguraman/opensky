@@ -977,3 +977,51 @@ test("a pending local task survives a learned hum until the Stop fixture starts"
   assert.deepEqual(actions, []);
   client.close();
 });
+
+test("complete voice commands can finish early without splitting bare Stop or a window prefix", () => {
+  const commands = new LocalCommands();
+  assert.equal(complete("Stop listening!", commands, "en"), true);
+  for (const text of [
+    "Stop",
+    "Stop the video",
+    "Stop listening to the podcast",
+    "Minimize",
+    "Minimize the window and open a tab",
+    "Close the browser",
+  ])
+    assert.equal(complete(text, commands, "en"), false, text);
+  if (process.platform === "win32")
+    assert.ok(complete("Minimize the window.", commands, "en"));
+  assert.deepEqual(commands.match("Scroll down. No. Scroll up."), {
+    action: "scroll",
+    dy: -600,
+  });
+  assert.deepEqual(commands.match("Scroll down, no, scroll up."), {
+    action: "scroll",
+    dy: -600,
+  });
+  assert.equal(commands.match("Scroll down and scroll up"), undefined);
+  assert.equal(commands.match("A tiny bit more"), undefined);
+  commands.completed({ action: "scroll", dy: -600 });
+  assert.deepEqual(commands.match("A tiny bit more"), {
+    action: "scroll",
+    dy: -100,
+  });
+});
+
+test("a slow packaged recognizer reserves its queue for a spoken interruption", async (t) => {
+  const { usePackagedWhisper } = require("../app/local-services");
+  usePackagedWhisper({ inferenceMs: 650 });
+  t.after(() => usePackagedWhisper(null));
+  let reads = 0;
+  const { input, events, speech } = busySpeech(async () => {
+    reads++;
+    return "Stop listening";
+  });
+  await input(25, 20);
+  assert.equal(reads, 0);
+  assert.ok(speech.unclear);
+  await input(13);
+  assert.equal(reads, 1);
+  assert.deepEqual(events, ["start", "submit Stop listening"]);
+});

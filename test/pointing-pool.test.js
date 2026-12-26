@@ -448,3 +448,33 @@ test("clears each image after a read while one model serves every request", asyn
   resetEngine();
   assert.equal(created, 1);
 });
+
+test("spatial pointing distinguishes repeated labels and declines ties", () => {
+  const { findLabel } = require("../app/controls/map");
+  const buttons = [
+    { name: "Save", role: "button", x: 150, y: 200 },
+    { name: "Save", role: "button", x: 800, y: 202 },
+  ];
+  const locate = (label) => findLabel(buttons, { label });
+  assert.equal(locate("Save button"), null);
+  assert.equal(locate("leftmost Save button"), buttons[0]);
+  assert.equal(locate("rightmost Save button"), buttons[1]);
+  assert.equal(locate("topmost Save button"), null);
+  const literal = { name: "Leftmost Save", role: "button", x: 500, y: 700 };
+  assert.equal(
+    findLabel([...buttons, literal], { label: "leftmost Save button" }),
+    literal,
+  );
+  const words = [10, 60].map((top) => ({
+    text: "Save",
+    confidence: 0.95,
+    flags: 3,
+    rect: { left: 10, right: 20, top, bottom: top + 10 },
+  }));
+  assert.deepEqual(matchLabel(words, "the bottommost Save button", 100, 100), {
+    x: 150,
+    y: 650,
+  });
+  assert.equal(matchLabel(words, "leftmost Save", 100, 100), null);
+  assert.equal(matchLabel(words.slice(1), "topmost Save", 100, 100), null);
+});

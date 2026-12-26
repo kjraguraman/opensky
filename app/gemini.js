@@ -1,3 +1,6 @@
+const { spokenStop } = require("./languages");
+const { Progress } = require("./controls/progress");
+const { checkIntent, compound } = require("./controls/intent");
 const { isDeepStrictEqual } = require("node:util");
 const { setTimeout: delay } = require("node:timers/promises");
 const {
@@ -77,13 +80,23 @@ class ScreenStream {
   }
   async update(inline = false) {
     const { signal } = this.controller;
+    // An ordered tool response needs a new frame now. Cancel only the
+    // background rate-limit wait, never a capture or a provider limit.
+    if (inline) this.background?.abort();
     while (this.reading) await this.reading;
     if (signal.aborted) return;
     clearTimeout(this.timer);
-    this.reading = this.capture(signal, inline);
+    this.background = inline ? null : new AbortController();
+    this.reading = this.capture(
+      this.background
+        ? AbortSignal.any([signal, this.background.signal])
+        : signal,
+      inline,
+    );
     try {
       return await this.reading;
     } finally {
+      this.background = null;
       this.reading = null;
       if (!signal.aborted && this.continuous)
         this.timer = setTimeout(
@@ -92,8 +105,17 @@ class ScreenStream {
         );
     }
   }
-  async capture(signal, inline) {
+  async capture(signal, inline, retry = true) {
+    const version = this.displayVersion();
+    // followScreen may intentionally switch monitors at the start of a read.
+    // Discard the ambiguous sample and allow one stable recapture.
+    const changed = () => !signal.aborted && version !== this.displayVersion();
+    const recapture = () => {
+      if (retry) return this.capture(signal, inline, false);
+      throw Error("Paused · The target changed. Ask again.");
+    };
     let frame = await this.frame(this.continuous);
+    if (changed()) return recapture();
     // Matching pixels on two screens don't make them the same target.
     const unchanged = () =>
       this.previous === frame && this.version === this.displayVersion();
@@ -114,6 +136,7 @@ class ScreenStream {
       await delay(Math.ceil(wait), null, { signal }).catch(() => {});
       if (signal.aborted) return;
       frame = await this.frame(this.continuous);
+      if (changed()) return recapture();
     }
     if (signal.aborted || !frame || unchanged()) return;
     if (!frame.startsWith(jpeg))
@@ -276,6 +299,7 @@ class Gemini {
         if (event.ready && !this.ready) {
           clearTimeout(this.timeout);
           this.ready = true;
+          this.liveProbe?.("google-setup-complete");
           this.openedAt = performance.now();
           this.finishConnect = null;
           this.screen = new ScreenStream(
@@ -309,11 +333,16 @@ class Gemini {
     if (data.length !== this.rate / 25) return;
     if (!this.streaming) {
       this.streaming = true;
+      this.liveProbe?.("microphone-stream");
       this.startVideo();
     }
     // Bound the backlog on a slow uplink. Acting on seconds-old input is unsafe.
     if (this.ws.bufferedAmount > 1024 * 1024)
       return this.fail("Gemini Live upload stalled. Check your connection.");
+    if (this.liveProbe && !this.detectedSound && isLoud(data)) {
+      this.detectedSound = true;
+      this.liveProbe("audio-level-detected");
+    }
     this.send(this.wire.audio(data.toString("base64")));
     // OpenRouter can deliver speech_stopped without a speech_started event.
     // Cancel a running batch locally while the provider detects the new turn.
@@ -325,6 +354,7 @@ class Gemini {
   begin() {
     this.turn?.controller.abort();
     const turn = (this.turn = {
+      progress: new Progress(),
       rounds: 0,
       again: 0,
       reply: "",
@@ -370,6 +400,7 @@ class Gemini {
     const frame = this.screen.previous;
     const hint = this.observe && (await this.observe(frame));
     if (this.turn !== turn) return;
+    turn.progress.observe(frame);
     turn.invoke = this.bind?.(frame);
     turn.observed = true;
     turn.preparing = false;
@@ -380,13 +411,14 @@ class Gemini {
     ))
       this.send(message);
   }
-  // Only constrain the next tool call. A transcript never triggers input by itself.
+  // Partial speech can preaim. Only a completed utterance may arm local input.
   expect(turn, raw) {
     if (turn.rounds || typeof raw !== "string") return;
     const text = raw
       .trim()
       .replace(/[.!?]+$/, "")
       .trim();
+    turn.request = text;
     const step = local(text, this.language);
     // On Windows, let visual tab actions (new_tab / clicking '+') run without
     // forcing a silent Ctrl+T shortcut.
@@ -420,10 +452,6 @@ class Gemini {
       "close_tab",
       "page_action",
     ];
-    const compound =
-      /\b(?:and|then|after|switch|list|show|search|type|click|sign in|log in|navigate|go to)\b/i.test(
-        text,
-      ) || text.includes(",");
     const canFast =
       process.platform === "win32" &&
       this.direct &&
@@ -435,7 +463,8 @@ class Gemini {
       !this.speaking &&
       step &&
       fastActions.includes(step.action) &&
-      !compound;
+      turn.speechEnded &&
+      !compound(text);
     clearTimeout(turn.fastTimer);
     turn.fastTimer = null;
     if (turn.cancelFast) {
@@ -459,8 +488,14 @@ class Gemini {
         )
           return;
         turn.fastTimer = null;
+        if (
+          !turn.requestFrame ||
+          turn.requestVersion !== this.screen.displayVersion()
+        )
+          return;
         turn.rounds = 1;
         turn.pending = new Set(["local-fast"]);
+        this.liveProbe?.("local-dispatch");
         turn.controller.signal.removeEventListener("abort", cancelFast);
         turn.cancelFast = null;
         Promise.resolve(this.act([step], true))
@@ -519,6 +554,9 @@ class Gemini {
       return this.renewIfIdle();
     }
     if (e.cost != null) this.cost?.(e.cost);
+    if (e.started) this.liveProbe?.("speech-start");
+    if (e.speechEnded) this.liveProbe?.("speech-end");
+    if (e.calls?.length) this.liveProbe?.("google-tool-proposal");
     if (e.started) this.speaking = true;
     // The picture after a step can cut Google off in the middle of a sentence.
     // Nobody spoke then, and the answer to that picture is still to come.
@@ -548,11 +586,26 @@ class Gemini {
     const turn = this.turn;
     // Never let a frame, a greeting or a late response initiate desktop input.
     if (!turn || turn.preparing) return;
+    if (e.speechEnded) turn.speechEnded = true;
     if (e.transcript && this.streaming) {
       // Google streams input transcription in fragments; OpenRouter sends it whole.
+      if (!turn.heard) this.liveProbe?.("google-transcript");
       turn.heard = this.direct
         ? (turn.heard || "") + e.transcript
         : e.transcript;
+    }
+    if ((e.transcript || e.speechEnded) && turn.heard) {
+      if (
+        this.stopListening &&
+        (!this.direct || turn.speechEnded) &&
+        spokenStop(turn.heard)
+      ) {
+        turn.controller.abort();
+        clearTimeout(this.timer);
+        this.turn = null;
+        this.stopListening();
+        return;
+      }
       this.expect(turn, turn.heard);
     }
     if (e.delta || e.visible || e.calls?.length) turn.answered = true;
@@ -561,6 +614,7 @@ class Gemini {
       turn.written = text.length <= spacingLimit ? text : null;
     }
     if (e.delta) {
+      if (!turn.reply) this.liveProbe?.("google-response");
       if (this.direct && turn.reply && turn.reply.length < spacingLimit)
         (turn.splits ??= new Set()).add(turn.reply.length);
       turn.reply += e.delta;
@@ -603,6 +657,7 @@ class Gemini {
     const frame = this.screen.previous;
     const hint = this.observe && (await this.observe(frame));
     if (this.turn !== turn) return;
+    turn.progress.observe(frame);
     turn.invoke = this.bind?.(frame);
     return { data, hint };
   }
@@ -663,6 +718,7 @@ class Gemini {
   async execute(turn, calls) {
     clearTimeout(turn.fastTimer);
     turn.fastTimer = null;
+    if (turn.pending?.has("local-fast")) return;
     if (calls.every((c) => this.seen.has(c.id))) return;
     const single = !!(turn.builtin || turn.target);
     if (single && turn.pending) return;
@@ -716,20 +772,11 @@ class Gemini {
         throw Error("A pointing request can only draw a marker.");
       } else batches[0] = [first];
     }
-    // Semantic intent guard: never allow a close call when the user clearly
-    // asked to minimize/minimise, maximize/maximise, or restore.
-    const spokenText = (turn.heard ?? turn.asked ?? "").trim();
-    if (
-      /^(?:please\s+)?(?:minimi[sz]e|maximi[sz]e|restore)\b/i.test(
-        spokenText,
-      ) &&
-      !/\b(?:close|quit|exit)\b/i.test(spokenText) &&
-      batches.flat().some((s) => s.action === "close")
-    ) {
-      throw Error(
-        "Refused: the user asked to minimize, maximize, or restore — never to close.",
-      );
-    }
+    const exactRequest = checkIntent(
+      turn.request,
+      batches.flat(),
+      this.language,
+    );
     // Live providers can retry an action with a new call ID before the
     // updated screen arrives. Don't apply an identical input twice.
     const comparison = batches.map(
@@ -759,6 +806,7 @@ class Gemini {
         turn.requestFrame = null;
         await this.observe(frame, false);
         if (this.turn !== turn) return;
+        turn.progress.observe(frame);
         turn.invoke = this.bind?.(frame);
         turn.observed = true;
       }
@@ -777,26 +825,25 @@ class Gemini {
         const already = turn.partly
           ? "The first part of this already ran, so nothing was sent now. Send only the rest."
           : "This action already ran. The duplicate was skipped. Stop and wait for a new request.";
+        if (!skip && !single && turn.progress.check(comparison[i])) {
+          this.turn = null;
+          turn.controller.abort();
+          clearTimeout(this.timer);
+          this.done("Paused a repeated action. Ask to continue.");
+          this.renewIfIdle();
+          return;
+        }
         const output = later
           ? oneAtATime
           : skip
             ? already
             : await (this.bind ? turn.invoke(input) : this.act(input)).catch(
                 (err) => {
-                  const staleTarget =
-                    err?.message === "Paused · The target changed. Ask again.";
-                  const canRetry =
-                    staleTarget &&
-                    !single &&
-                    this.bind &&
-                    !err?.answered &&
-                    this.turn === turn &&
-                    (turn.staleRetries ?? 0) < 2;
-                  if (!canRetry) throw err;
-                  turn.staleRetries = (turn.staleRetries ?? 0) + 1;
+                  if (single || !this.bind || this.turn !== turn) throw err;
+                  const recovery = turn.progress.recover(err);
                   turn.previous = null;
                   turn.requestFrame = null;
-                  return "The screen changed before this step ran, so nothing was sent. Inspect the updated screen and decide your next step.";
+                  return recovery;
                 },
               );
         if (this.turn !== turn) return;
@@ -804,7 +851,8 @@ class Gemini {
           // Nothing ran, so it isn't done, and the same call isn't a repeat.
           if (single) throw Error("Paused · The target changed. Ask again.");
           turn.previous = null;
-        }
+        } else if (!skip && !single && turn.previous)
+          turn.progress.record(comparison[i]);
         results.push({
           id: calls[i].id,
           name: "desktop",
@@ -818,28 +866,28 @@ class Gemini {
       // Skip the redundant screenshot round-trip only for standalone
       // single-step window/tab actions. Compound requests must continue to
       // the next screen and next step.
-      const rawRequest = (turn.heard ?? turn.asked ?? "").trim();
-      const compoundRequest =
-        /\b(?:and|then|after|switch|list|show|search|type|click|sign in|log in|navigate|go to)\b/i.test(
-          rawRequest,
-        ) || rawRequest.includes(",");
       const onlyAction =
         batches.length === 1 && batches[0].length === 1
           ? batches[0][0].action
           : null;
+      // A click alone does not prove that the tab or page changed. Only
+      // skip the next observation for a confirmed Windows result.
+      const output = results[0]?.response?.output || "";
+      const closed =
+        onlyAction === "close" &&
+        /^Clicked Close on .+ and closed it\.$/.test(output);
+      const changedWindow =
+        onlyAction === "window_action" &&
+        /^(?:Visually clicked (?:minimize|maximize|restore) on .+|Restored .+|.+ is already (?:minimized|maximized|restored))\.$/.test(
+          output,
+        );
       const localVerified =
         turn.rounds === 1 &&
-        !compoundRequest &&
-        [
-          "close",
-          "new_tab",
-          "close_tab",
-          "window_action",
-          "page_action",
-        ].includes(onlyAction) &&
-        !/not running|could not|cannot|still open|paused/i.test(
-          results[0]?.response?.output || "",
-        );
+        !repeat &&
+        !turn.partly &&
+        !turn.invoke?.unsent?.() &&
+        ((closed && (!turn.request || exactRequest)) ||
+          (changedWindow && exactRequest));
       if (single || localVerified) {
         for (const message of this.wire.results(results, null, true))
           this.send(message);
@@ -859,6 +907,8 @@ class Gemini {
       this.arm();
       const view = await this.look(turn);
       if (!view) return;
+      const guidance = turn.progress.guidance(turn.request);
+      if (guidance) results.at(-1).response.output += "\n" + guidance;
       if (view.hint) results.at(-1).response.output += "\n" + view.hint;
       turn.pending = null;
       this.deadline(turn);

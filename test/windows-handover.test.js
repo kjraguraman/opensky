@@ -193,6 +193,9 @@ function desktop(t, { locale = "en", gap = 8, access } = {}) {
     "./native": driver,
     "./setup-window": {},
     "./presence": {},
+    "./controls/start-menu": {
+      launchFromStart: async (name) => state.opened.push(name),
+    },
     "./windows-apps": {
       windowsApps,
       // Exercise the installed-app launcher without touching the real disk.
@@ -204,11 +207,17 @@ function desktop(t, { locale = "en", gap = 8, access } = {}) {
           installed: () => false,
           run: mocks["node:child_process"].spawn,
         }),
-      findWindowsApp: () => null,
-      openInstalledWindowsApp: async () => {
+      findWindowsApp: () => state.startEntry || null,
+      openInstalledWindowsApp: async (name, options) => {
+        if (state.startEntry) {
+          state.opened.push(options.find(name).id);
+          return;
+        }
         throw Error("Unsupported app");
       },
-      loadPackagedApps: async () => [],
+      loadPackagedApps: async () =>
+        state.startEntry ? [state.startEntry] : [],
+      launchedInFront: require("../app/windows-apps").launchedInFront,
       listRunningWindows: async () => [],
       runningAppNames: () => [],
       matchRunningWindows: () => ({ protected: false, matches: [] }),
@@ -2036,7 +2045,8 @@ test("only a final standalone spoken Stop closes the session before any picture 
     client.server = async () => "unused";
     desk.picture = t.mock.fn(() => "data:image/jpeg;base64,YWJj");
     push(10, true);
-    push(59);
+    // "Stop listening" is complete. Bare Stop can still introduce a sentence.
+    push(words === "Stop listening!" ? 12 : 59);
     await new Promise(setImmediate);
     assert.equal(desk.api.voice, true, words);
     push(1);
@@ -2499,5 +2509,42 @@ test("a pause reads the same in every language", async (t) => {
     assert.equal(notice.title, translate(locale, "Paused"));
     assert.equal(notice.right.act, "carry");
     assert.doesNotMatch(notice.text, /target|Ask again/);
+  }
+});
+
+test("Calculator handoff verifies the foreground app, never a different process", async (t) => {
+  for (const [exe, result] of [
+    ["CalculatorApp.exe", "done"],
+    ["unrelated.exe", "note"],
+  ]) {
+    const desk = desktop(t);
+    desk.later(160, () => {
+      desk.switchTo("calculator");
+      desk.app = exe;
+    });
+    await desk.api.run("open calculator");
+    assert.deepEqual(ends(desk), [result]);
+    assert.equal(desk.opened.length, 1);
+  }
+});
+
+test("Windows Calendar uses its exact Start registration and refuses Outlook handoffs", async (t) => {
+  for (const app of ["HxCalendarApp.exe", "olk.exe"]) {
+    const desk = desktop(t);
+    desk.startEntry = {
+      kind: "packaged",
+      name: "Calendar",
+      id: "microsoft.windowscommunicationsapps_8wekyb3d8bbwe!microsoft.windowslive.calendar",
+    };
+    desk.later(120, () => {
+      desk.switchTo("calendar");
+      desk.app = app;
+    });
+    await desk.api.run("open calendar");
+    assert.deepEqual(desk.opened, ["Calendar"]);
+    if (app === "olk.exe")
+      assert.match(desk.ended.at(-1).text, /Calendar.*Outlook/i);
+    else assert.deepEqual(ends(desk), ["done"]);
+    assert.deepEqual(desk.sent, []);
   }
 });

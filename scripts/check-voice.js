@@ -15,7 +15,10 @@ const say = require("./synthetic-speech");
 
 const rate = 16000;
 const block = rate / 50;
-const voices = (process.env.OPENSKY_VOICES || "Samantha,Daniel").split(",");
+const voices = (
+  process.env.OPENSKY_VOICES ||
+  (process.platform === "win32" ? "" : "Samantha,Daniel")
+).split(",");
 const language = process.env.OPENSKY_LANGUAGE || "auto";
 // Other builds of the pipeline can be compared with this one.
 const { Speech } = require(

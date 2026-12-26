@@ -326,6 +326,10 @@ test(
       },
     });
     await flush();
+    assert.match(
+      results(ws).at(-1).response.output,
+      /attempted in order: new_tab/,
+    );
     assert.ok(frames > beforeCall, "should capture fresh frame for next step");
     assert.equal(answers.length, 0, "should not end the turn after step 1");
     assert.ok(
@@ -395,6 +399,13 @@ test(
     });
     await flush();
     assert.equal(localCalls.length, 0);
+    await new Promise((r) => setTimeout(r, 230));
+    assert.equal(
+      localCalls.length,
+      0,
+      "a partial transcript cannot authorize input",
+    );
+    ws.message({ voiceActivity: { type: "ACTIVITY_END" } });
     await new Promise((r) => setTimeout(r, 230));
     await flush();
     assert.equal(localCalls.length, 1);
@@ -2034,4 +2045,197 @@ test("auto-resume caps repeated drops and never retries auth errors, missing han
     assert.equal(created, 0);
     assert.deepEqual(errors, []);
   }
+});
+
+test("discard a capture if the shared display changes while reading", async (t) => {
+  let version = 0;
+  const { bot } = setup(t, "gemini", {
+    displayVersion: () => version,
+    frame: async () => (++version === 1 ? blue : red),
+  });
+  await start(bot);
+  await assert.rejects(bot.ask("What is visible?"), /target changed/i);
+  assert.notEqual(bot.screen.previous, blue);
+});
+
+test(
+  "a request to close a tab never authorizes closing the app",
+  { skip: process.platform !== "win32" },
+  async (t) => {
+    const { bot, actions, errors } = setup(t);
+    const ws = await start(bot);
+    await bot.ask("Close the first tab");
+    ws.message({
+      toolCall: {
+        functionCalls: [
+          {
+            id: "wrong",
+            name: "desktop",
+            args: {
+              steps: [{ action: "close", text: "chrome", effect: "none" }],
+            },
+          },
+        ],
+      },
+    });
+    await flush();
+    assert.deepEqual(actions, []);
+    assert.match(errors.at(-1), /tab/i);
+  },
+);
+
+test(
+  "a display switch invalidates a pending local voice command",
+  { skip: process.platform !== "win32" },
+  async (t) => {
+    let version = 1;
+    const { bot, actions } = setup(t, "gemini", {
+      displayVersion: () => version,
+    });
+    const ws = await start(bot);
+    bot.audio(Buffer.alloc(640));
+    await flush();
+    ws.message({
+      serverContent: { inputTranscription: { text: "Minimize window" } },
+    });
+    ws.message({ voiceActivity: { type: "ACTIVITY_END" } });
+    version++;
+    await new Promise((r) => setTimeout(r, 230));
+    assert.deepEqual(actions, []);
+  },
+);
+
+test("one monitor switch recaptures the new display before sharing", async (t) => {
+  let version = 0,
+    reads = 0;
+  const { bot } = setup(t, "gemini", {
+    displayVersion: () => version,
+    frame: async () => {
+      reads++;
+      if (!version) {
+        version++;
+        return blue;
+      }
+      return red;
+    },
+  });
+  await start(bot);
+  await bot.ask("What is visible?");
+  assert.equal(reads, 2);
+  assert.equal(bot.screen.previous, red);
+  assert.equal(bot.screen.version, 1);
+});
+
+test(
+  "an unconfirmed window action needs a fresh observation",
+  { skip: process.platform !== "win32" },
+  async (t) => {
+    let reads = 0;
+    const { bot, answers } = setup(t, "gemini", {
+      frame: async () => {
+        reads++;
+        return red;
+      },
+      bind: () => async () =>
+        "Clicked minimize on Browser, but Windows did not confirm the state change.",
+    });
+    const ws = await start(bot);
+    await bot.ask("Minimize window");
+    const before = reads;
+    ws.message({
+      toolCall: {
+        functionCalls: [
+          {
+            id: "min",
+            name: "desktop",
+            args: {
+              steps: [
+                { action: "window_action", text: "minimize", effect: "none" },
+              ],
+            },
+          },
+        ],
+      },
+    });
+    await flush();
+    assert.ok(reads > before);
+    assert.deepEqual(answers, []);
+  },
+);
+
+test("tool observation preempts a throttled background upload without reusing its frame", async (t) => {
+  let view = blue;
+  const { bot, actions } = setup(t, "gemini", { frame: async () => view });
+  const ws = await start(bot);
+  bot.audio(Buffer.alloc(640));
+  await flush();
+  view = red;
+  const background = bot.screen.update();
+  await flush();
+  view = image + "Z3JlZW4=";
+  const at = performance.now();
+  await bot.ask("Describe the new screen");
+  await background;
+  assert.ok(performance.now() - at < 500);
+  assert.equal(bot.screen.previous, view);
+  assert.equal(ws.sent.filter((x) => x.realtimeInput?.video).length, 1);
+  assert.deepEqual(actions, []);
+});
+
+test("Gemini halts alternating clicks on the same screen", async (t) => {
+  const sent = [];
+  const { bot, answers } = setup(t, "gemini", {
+    bind: () => async (steps) => {
+      sent.push(steps[0].x);
+      return "Clicked";
+    },
+  });
+  const ws = await start(bot);
+  await bot.ask("Find the details");
+  for (const [i, x] of [100, 200, 100, 200].entries()) {
+    ws.message({
+      toolCall: {
+        functionCalls: [
+          {
+            id: String(i),
+            name: "desktop",
+            args: { steps: [{ action: "click", x, y: 100, effect: "none" }] },
+          },
+        ],
+      },
+    });
+    await flush();
+  }
+  assert.deepEqual(sent, [100, 200, 100]);
+  assert.match(answers.at(-1), /repeated action/);
+});
+
+test("Gemini respects a completed spoken stop, never a partial or a longer sentence", async (t) => {
+  let stops = 0;
+  const { bot, actions } = setup(t, "gemini", {
+    stopListening: () => {
+      stops++;
+    },
+  });
+  const ws = await start(bot);
+  bot.audio(Buffer.alloc(640));
+  await flush();
+  const say = (text) =>
+    ws.message({ serverContent: { inputTranscription: { text } } });
+  say("Stop");
+  await flush();
+  assert.equal(stops, 0);
+  say(" the video");
+  ws.message({ voiceActivity: { type: "ACTIVITY_END" } });
+  await flush();
+  assert.equal(stops, 0);
+  ws.message({ voiceActivity: { type: "ACTIVITY_START" } });
+  say("Stop listening.");
+  await flush();
+  assert.equal(stops, 0);
+  ws.message({ voiceActivity: { type: "ACTIVITY_END" } });
+  await flush();
+  assert.equal(stops, 1);
+  assert.equal(bot.turn, null);
+  assert.deepEqual(actions, []);
 });

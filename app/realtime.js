@@ -1,3 +1,5 @@
+const { Progress } = require("./controls/progress");
+const { checkIntent } = require("./controls/intent");
 const { ProxiedSocket } = require("./proxy");
 const {
   modelTool,
@@ -146,6 +148,7 @@ class Live {
     }
   }
   close() {
+    this.progress = null;
     this.closed = true;
     this.generation++;
     this.queue = [];
@@ -166,6 +169,8 @@ class Live {
     });
   }
   interrupt() {
+    this.progress = new Progress();
+    this.requestText = null;
     this.invoke = null;
     this.generation++;
     this.stopPreview();
@@ -185,6 +190,7 @@ class Live {
   async ask(text) {
     if (this.closed) return;
     this.interrupt();
+    this.requestText = text;
     this.rounds = 0;
     await this.respond(this.generation, text);
   }
@@ -197,6 +203,7 @@ class Live {
     const hint = this.observe && (await this.observe(frame));
     if (this.closed || g !== this.generation) return;
     this.invoke = this.bind?.(frame);
+    this.progress?.observe(frame);
     const content = [{ type: "input_image", image_url: frame }];
     if (hint) content.push({ type: "input_text", text: hint });
     if (text) content.push({ type: "input_text", text });
@@ -269,12 +276,41 @@ class Live {
       throw Error("Paused · Duplicate or missing tool ID.");
     this.seen.add(call.call_id);
     const steps = toolSteps(call, this);
+    checkIntent(this.requestText, steps, this.language);
     try {
-      const result = await (this.bind ? this.invoke(steps) : this.act(steps));
+      const progress = this.bind && this.progress;
+      const invoke = this.invoke;
+      const proposal = progress && (invoke.forComparison?.(steps) ?? steps);
+      if (progress && progress.check(proposal)) {
+        if (progress.blocked) {
+          this.report(call, "Repeated input paused.");
+          this.pending = false;
+          this.invoke = null;
+          this.progress = null;
+          this.done("Paused a repeated action. Ask to continue.");
+          return;
+        }
+        progress.blocked = true;
+        this.report(
+          call,
+          "The view is unchanged and this input would repeat a previous action. Nothing was sent. Check the result and choose a different visible route or explain the blocker.",
+        );
+        return;
+      }
+      const result = await (this.bind ? invoke(steps) : this.act(steps));
+      if (progress && !invoke.unsent?.()) progress.record(proposal);
       if (this.closed || g !== this.generation) return;
-      this.report(call, result || "Executed");
+      const guidance = progress && progress.guidance(this.requestText);
+      this.report(
+        call,
+        guidance
+          ? [result || "Executed", guidance].join("\n")
+          : result || "Executed",
+      );
     } catch (error) {
-      if (!this.closed && g === this.generation) throw error;
+      if (this.closed || g !== this.generation) return;
+      if (!this.bind || !this.progress) throw error;
+      this.report(call, this.progress.recover(error));
     }
   }
   async receive(e) {
@@ -302,6 +338,7 @@ class Live {
           const hint = this.observe && (await this.observe(frame));
           if (this.closed || g !== this.generation) return;
           this.invoke = this.bind?.(frame);
+          this.progress?.observe(frame);
           if (hint)
             this.send("conversation.item.create", {
               item: {
@@ -399,6 +436,7 @@ class Live {
         }
         if (!calls.length) {
           this.invoke = null;
+          this.progress = null;
           this.done(this.reply || "Done");
           return;
         }
@@ -413,6 +451,7 @@ class Live {
           else await this.perform(call, g);
           if (this.closed || g !== this.generation) return;
         }
+        if (this.bind && !this.progress) return;
         await this.respond(g);
       }
     }

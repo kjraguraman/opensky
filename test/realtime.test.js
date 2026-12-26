@@ -468,3 +468,139 @@ test("Realtime restricts a control click to the opted-in screen binding", async 
     client.close();
   }
 });
+
+test(
+  "typed Realtime window actions stay bound to the requested operation",
+  { skip: process.platform !== "win32" },
+  async (t) => {
+    const { client, acted, ws } = setup();
+    t.after(() => client.close());
+    ws.open();
+    await client.ask("Minimize window");
+    const call = {
+      name: "desktop",
+      call_id: "wrong",
+      arguments: JSON.stringify({
+        steps: [{ action: "window_action", text: "maximize", effect: "none" }],
+      }),
+    };
+    await assert.rejects(
+      client.perform(call, client.generation),
+      /did not match/,
+    );
+    assert.deepEqual(acted, []);
+    await client.ask("Maximize window");
+    await client.perform({ ...call, call_id: "right" }, client.generation);
+    assert.equal(acted.length, 1);
+  },
+);
+
+function sendAction(client, id, x = 100) {
+  return client.receive({
+    type: "response.done",
+    response: {
+      metadata: { turn: String(client.generation) },
+      status: "completed",
+      output: [
+        {
+          type: "function_call",
+          name: "desktop",
+          call_id: id,
+          arguments: JSON.stringify({
+            steps: [{ action: "click", x, y: 100, effect: "none" }],
+          }),
+        },
+      ],
+    },
+  });
+}
+test("Realtime replans a stale click from a fresh screen without replaying it", async (t) => {
+  let reads = 0;
+  const sent = [];
+  const { client, ws } = setup({
+    frame: async () => String(++reads),
+    bind: (frame) => async (steps) => {
+      if (frame === "1") throw Error("Paused · The target changed. Ask again.");
+      sent.push([frame, steps[0].x]);
+    },
+  });
+  t.after(() => client.close());
+  ws.open();
+  await client.ask("Find the next page");
+  await sendAction(client, "a");
+  assert.equal(reads, 2);
+  assert.deepEqual(sent, []);
+  await sendAction(client, "b", 300);
+  assert.deepEqual(sent, [["2", 300]]);
+});
+test("Realtime pauses an alternating click loop on unchanged pixels", async (t) => {
+  const sent = [];
+  const { client, ws } = setup({
+    bind: () => async (steps) => {
+      sent.push(steps[0].x);
+    },
+  });
+  t.after(() => client.close());
+  ws.open();
+  await client.ask("Find a result");
+  for (const [i, x] of [100, 200, 100, 200, 100, 200].entries())
+    await sendAction(client, String(i), x);
+  assert.deepEqual(sent, [100, 200, 100]);
+});
+
+test("Realtime limits stale replans and never retries after approval", async (t) => {
+  for (const answered of [true, false]) {
+    let reads = 0;
+    const { client, ws } = setup({
+      frame: async () => String(++reads),
+      bind: () => async () => {
+        throw Object.assign(Error("Paused · The target changed. Ask again."), {
+          answered,
+        });
+      },
+    });
+    t.after(() => client.close());
+    ws.open();
+    await client.ask("Find the next page");
+    if (!answered) {
+      await sendAction(client, "a");
+      await sendAction(client, "b");
+    }
+    await assert.rejects(sendAction(client, "last"), /target changed/);
+    assert.equal(reads, answered ? 1 : 3);
+  }
+});
+test("Realtime allows the same click after a real screen change", async (t) => {
+  let reads = 0,
+    clicks = 0;
+  const { client, ws } = setup({
+    frame: async () => String(++reads),
+    bind: () => async () => {
+      clicks++;
+    },
+  });
+  t.after(() => client.close());
+  ws.open();
+  await client.ask("Next twice");
+  await sendAction(client, "a");
+  await sendAction(client, "b");
+  assert.equal(clicks, 2);
+});
+test("a late stale error cannot restart an interrupted Realtime request", async (t) => {
+  let reject;
+  const { client, ws } = setup({
+    bind: () => () =>
+      new Promise((_, r) => {
+        reject = r;
+      }),
+  });
+  t.after(() => client.close());
+  ws.open();
+  await client.ask("Find the next page");
+  const work = sendAction(client, "a");
+  client.interrupt();
+  const count = ws.sent.length;
+  reject(Error("Paused · The target changed. Ask again."));
+  await work;
+  assert.equal(ws.sent.length, count);
+});

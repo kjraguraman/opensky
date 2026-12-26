@@ -60,6 +60,7 @@ const {
   findWindowsApp,
   openInstalledWindowsApp,
   loadPackagedApps,
+  launchedInFront,
   listRunningWindows,
   runningAppNames,
   matchRunningWindows,
@@ -74,6 +75,8 @@ const {
   isWindowMinimized,
   isWindowForeground,
 } = require("./windows-apps");
+const { launchFromStart } = require("./controls/start-menu");
+const { waitForTaskbarApp, waitForLaunch } = require("./controls/launch");
 const Live = require("./realtime");
 const { Gemini } = require("./gemini");
 const LocalVision = require("./local-vision");
@@ -2811,7 +2814,7 @@ async function glideToPoint(point, signal, minMs = 0) {
   signal?.throwIfAborted();
   return { dip, arrived: glide?.arrived !== false };
 }
-async function clickScreenPoint(point, signal, minMs = 320) {
+async function clickScreenPoint(point, signal, minMs = 320, recheck) {
   const { dip, arrived } = await glideToPoint(point, signal, minMs);
   if (!arrived)
     throw Error("Paused · Could not confirm visual cursor arrival.");
@@ -2823,13 +2826,60 @@ async function clickScreenPoint(point, signal, minMs = 320) {
     verify();
     tapPointer();
     await delay(24);
+    if (recheck) await recheck();
     verify();
     return driver.click(place, "left", 1);
   });
 }
+async function visualStart(name, signal) {
+  return launchFromStart(name, {
+    signal,
+    button: () => guard.access.run("taskbarButton", { query: "__start__" }),
+    foreground: () => frontApp()?.id,
+    click: (point, recheck) => clickScreenPoint(point, signal, 280, recheck),
+    type: (text) => driver.type(text),
+    typing: () => driver.typing?.(),
+    result: (query) => guard.access.run("startResult", { query }),
+    sleep: delay,
+  });
+}
 let preaimTask = null;
+let startEntries;
+const calendarId =
+  "microsoft.windowscommunicationsapps_8wekyb3d8bbwe!microsoft.windowslive.calendar";
+async function openStartCalendar(signal, started) {
+  // The old outlookcal: association can launch an inbox. Use only the
+  // registered Calendar name when choosing a visible Start result.
+  const entries = await (startEntries ?? loadPackagedApps());
+  signal.throwIfAborted();
+  const entry = entries.find((item) => item.id.toLowerCase() === calendarId);
+  if (!entry)
+    throw Error(
+      "Windows Calendar is unavailable in Start. I did not open another app.",
+    );
+  await visualStart(entry.name, signal);
+  const ready = () => /^hxcalendarapp\.exe$/i.test(frontApp()?.id || "");
+  const verified = await waitForLaunch(ready, signal, delay);
+  if (!verified) {
+    const outlook = /^(olk|outlook)\.exe$/i.test(frontApp()?.id || "");
+    traceAction(
+      "open",
+      "calendar",
+      started,
+      outlook ? "outlook_foreground" : "calendar_unverified",
+    );
+    throw Error(
+      outlook
+        ? "Calendar did not come forward. Outlook is in front. I stopped here."
+        : "Windows did not confirm Calendar opened. I stopped here.",
+    );
+  }
+  traceAction("open", "calendar", started, "calendar_verified");
+  return "HxCalendarApp.exe";
+}
 async function preaimStep(step) {
   if (!windows || busy || reviewing() || !ownPointer) return;
+  if (step.action === "open" && step.text?.toLowerCase() === "calendar") return;
   const token = epoch;
   const key = `${step.action}:${step.text || ""}`;
   const check = () => token === epoch && !busy && !reviewing();
@@ -2890,6 +2940,8 @@ async function openProgram(name, signal = guard.signal) {
   if (process.platform === "win32") {
     return withAppLock(name.toLowerCase(), async () => {
       const started = performance.now();
+      if (name.toLowerCase() === "calendar")
+        return openStartCalendar(signal, started);
       let existing = null;
       if (name !== "files") {
         try {
@@ -2917,13 +2969,16 @@ async function openProgram(name, signal = guard.signal) {
       // 1. Visual Skydive flow: glide to the taskbar icon (running or pinned) and click it.
       let trayHit = null;
       const aimKey = `open:${name}`;
-      if (preaimTask && performance.now() - preaimTask.at < 3000) {
+      if (
+        preaimTask?.key === aimKey &&
+        performance.now() - preaimTask.at < 3000
+      ) {
         const recent = preaimTask;
         const result = await Promise.race([
           recent.promise,
           delay(250).then(() => null),
         ]);
-        if (recent.key === aimKey && result) trayHit = result;
+        if (result) trayHit = result;
       }
       signal?.throwIfAborted();
       if (!trayHit) {
@@ -2939,22 +2994,22 @@ async function openProgram(name, signal = guard.signal) {
       );
       if (trayHit) {
         await clickScreenPoint({ x: trayHit.x, y: trayHit.y }, signal);
-        for (let i = 0; i < 30; i++) {
-          await delay(40);
-          signal?.throwIfAborted();
-          const now = await listRunningWindows();
-          const found = matchRunningWindows(name, now);
-          const fg = foregroundWindowInfo();
-          if (!found.protected && found.matches.some((m) => m.Id === fg?.Id)) {
-            traceAction(
-              "open",
-              trayHit.name || name,
-              started,
-              "taskbar_click",
-              "UIA",
-            );
-            return found.matches.find((m) => m.Id === fg?.Id).Name + ".exe";
-          }
+        const match = await waitForTaskbarApp({
+          signal,
+          sleep: delay,
+          foreground: foregroundWindowInfo,
+          lookup: async () =>
+            matchRunningWindows(name, await listRunningWindows()),
+        });
+        if (match) {
+          traceAction(
+            "open",
+            trayHit.name || name,
+            started,
+            "taskbar_click",
+            "UIA",
+          );
+          return match.Name + ".exe";
         }
         // Multiple windows on taskbar can show a preview strip — finish by focusing directly.
         if (existing && !existing.protected && existing.matches.length > 0) {
@@ -3002,6 +3057,15 @@ async function openProgram(name, signal = guard.signal) {
       }
       // 3. Not running and not pinned: visually click Search/Start and type verified app name.
       const installed = findWindowsApp(name);
+      if (
+        installed?.kind === "packaged" &&
+        installed.name.toLowerCase() === name.toLowerCase()
+      ) {
+        signal.throwIfAborted();
+        await visualStart(installed.name, signal);
+        traceAction("open", name, started, "start_menu_visual");
+        return;
+      }
       const displayName =
         installed?.name ||
         (Object.hasOwn(startSearchNames, name)
@@ -3121,6 +3185,21 @@ function programInFront(expected) {
 async function openLocal(name, signal) {
   const expected = await openProgram(name, signal);
   signal.throwIfAborted();
+  if (
+    windows &&
+    (expected || (!folders.includes(name) && name !== "browser"))
+  ) {
+    const ready = () =>
+      expected
+        ? programInFront(expected)
+        : launchedInFront(name, frontApp()?.id);
+    if (!(await waitForLaunch(ready, signal, delay)))
+      guard.unverifiedLaunch = true;
+    live?.liveProbe?.(
+      guard.unverifiedLaunch ? "launch-unverified" : "launch-verified",
+    );
+    return;
+  }
   // Give a cold start a moment. Only re-read the app in front, never launch
   // again or send input to find out whether the handoff worked.
   for (let i = 0; expected && i < 6; i++) {
@@ -4052,7 +4131,21 @@ function connect() {
         beforeNextStep = showStop();
     }, 600);
   }
+  const liveProbe =
+    mode === "gemini" && process.env.OPENSKY_LIVE_CHECK === "1"
+      ? (event) =>
+          console.log(
+            "[live-check] " + Math.round(performance.now()) + " " + event,
+          )
+      : undefined;
+  if (liveProbe)
+    liveProbe(
+      credentials(config, providerEnv).gemini.env
+        ? "environment-key"
+        : "saved-key",
+    );
   return (live = new Client(key, {
+    liveProbe,
     prepare,
     tr: trace,
     provider: mode,
@@ -4133,6 +4226,7 @@ function connect() {
       offerStop(token);
       return shot;
     },
+    stopListening: () => stop(),
     preaim: preaimStep,
     point: (text) => inPlace(() => guard.point(text, config.language)),
     partial: (text) => ui("partial", text),
@@ -4999,7 +5093,7 @@ else
   app.whenReady().then(() => {
     startedAtLogin = login.launchedAtLogin();
     if (!waylandOnly) login.repair();
-    if (windows) loadPackagedApps().catch(() => {});
+    if (windows) startEntries = loadPackagedApps().catch(() => []);
     const systemLanguages = app.getPreferredSystemLanguages();
     locale = language(systemLanguages[0] || app.getLocale());
     expectLanguages(systemLanguages);

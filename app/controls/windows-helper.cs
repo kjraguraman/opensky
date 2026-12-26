@@ -379,6 +379,49 @@ public sealed class ActiveWindow {
     return sb.ToString();
   }
 
+  // Only an app result in Windows Search, never a similarly named file or website.
+  public static Dictionary<string, object> StartResult(string query) {
+    if (String.IsNullOrWhiteSpace(query) || SetThreadDpiAwarenessContext(new IntPtr(-4)) == IntPtr.Zero) return null;
+    var handle = GetForegroundWindow();
+    int pid;
+    if (handle == IntPtr.Zero || GetWindowThreadProcessId(handle, out pid) == 0) return null;
+    using (var proc = Process.GetProcessById(pid)) {
+      string owner = proc.ProcessName.ToLowerInvariant();
+      if (owner != "searchhost" && owner != "searchapp" && owner != "searchui" && owner != "startmenuexperiencehost") return null;
+    }
+    var root = AutomationElement.FromHandle(handle);
+    var cache = new CacheRequest();
+    cache.Add(AutomationElement.NameProperty);
+    cache.Add(AutomationElement.ControlTypeProperty);
+    cache.Add(AutomationElement.BoundingRectangleProperty);
+    cache.Add(AutomationElement.IsOffscreenProperty);
+    cache.Add(AutomationElement.IsEnabledProperty);
+    Dictionary<string, object> hit = null;
+    using(cache.Activate()) {
+      var choices = root.FindAll(TreeScope.Descendants, new OrCondition(
+        new PropertyCondition(AutomationElement.ControlTypeProperty,ControlType.ListItem),
+        new PropertyCondition(AutomationElement.ControlTypeProperty,ControlType.Button),
+        new PropertyCondition(AutomationElement.ControlTypeProperty,ControlType.DataItem),
+        new PropertyCondition(AutomationElement.ControlTypeProperty,ControlType.Hyperlink)));
+      foreach (AutomationElement el in choices) {
+        var data = el.Cached;
+        if (!data.IsEnabled || data.IsOffscreen) continue;
+        string label = (data.Name ?? "").Trim().ToLowerInvariant();
+        string target = query.Trim().ToLowerInvariant();
+        if (!(label == target + ", app" || label.StartsWith(target + ", app,") ||
+              label == target + " app" || label == target + ", desktop app" ||
+              label == target + ", system" || label.StartsWith(target + ", system,"))) continue;
+        Rect r = data.BoundingRectangle;
+        if (r.IsEmpty || r.Width < 4 || r.Height < 4) continue;
+        int x=(int)(r.X+r.Width/2), y=(int)(r.Y+r.Height/2);
+        if (GetAncestor(WindowFromPoint(new Pixel{x=x,y=y}),2)!=handle) continue;
+        if(hit!=null)return null;
+        hit=new Dictionary<string, object>{{"x",x},{"y",y}};
+      }
+    }
+    return handle==GetForegroundWindow()?hit:null;
+  }
+
   public static Dictionary<string, object> TaskbarButton(string query) {
     if (SetThreadDpiAwarenessContext(new IntPtr(-4)) == IntPtr.Zero) return null;
     string q = (query ?? "").Trim().ToLowerInvariant();
@@ -683,7 +726,9 @@ public static class Helper {
       var window = Get(request, "window") as string;
       var reply = new Dictionary<string, object> { { "id", Get(request, "id") }, { "focus", null } };
       try {
-        if (Flag(request, "taskbarButton")) {
+        if (Flag(request,"startResult") && self!=0) {
+          reply["startResult"]=ActiveWindow.StartResult(Get(request,"query") as string);
+        } else if (Flag(request, "taskbarButton")) {
           reply["taskbarButton"] = ActiveWindow.TaskbarButton(
             Get(request, "query") as string
           );

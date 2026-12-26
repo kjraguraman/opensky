@@ -118,6 +118,10 @@ flowchart TD
 
 **An example.** You say “Scroll down”. That’s a built-in command, so the page moves and nothing leaves your computer. Then you say “Tell Sam we’re over budget”. That isn’t built in, so your words and a picture of the screen go to your AI. It answers with steps: click the message box, type the words, press Return. Opensky checks the steps, clicks and types. Return would send the message, so it stops and shows you the exact words. You say “Allow”. It checks that you’re still in the same window, presses Return once, and looks at the screen again to see whether it worked.
 
+For a pointing request with repeated labels, try “point to the rightmost Save button”. Opensky can place a marker when the labels are clearly separated. This does not click. During a multi-step live task, Opensky can request a new view after a target changes and pause repeated actions on an unchanged screen.
+
+On Windows, Gemini Live can move the pointer while you speak. The local command timer waits for an end-of-speech event. A change of display invalidates a pending local command. Gemini Live and typed OpenAI Realtime check recognized window and tab commands against proposed actions. See [live desktop control](docs/live-desktop-architecture.md).
+
 **A live conversation is different.** With Gemini Live or OpenAI Realtime, the AI hears you directly. Gemini Live also gets your screen about once a second while it listens. Google is asked to look at those pictures closely, because small buttons and text would be too blurry otherwise. After each step it gets the new picture in full detail. If Google sends back nothing at all, Opensky looks again and asks up to twice more. It never says “Done” because of a missing answer. The checks, the questions and Stop are the same. If Google supplies matching written text, the finished reply can restore missing spaces between transcription fragments. This never changes a command.
 
 ### The 14 actions
@@ -431,7 +435,9 @@ When detecting the start of a local request, Opensky limits how much a short noi
 
 **Which language you speak.** On **Automatic**, Opensky expects the language you spoke last, and at first the language of your computer. If a sentence sounds like another one, Opensky reads it again in that language. A short request can sound like almost any language: the small speech model takes “Abre Chrome” for Polish. So the languages your computer is set to count for more. Words that are common on a computer, such as “tab” and “browser”, help in English, Arabic, Hindi, Japanese and Korean, each only in its own language. [The results](docs/fast-voice.md#how-well-it-hears) are in the voice guide.
 
-**Stopping by voice.** When Whisper turns your speech into text locally, say “Stop” or “Stop listening” on its own. Opensky waits for the end of the sentence so you can still say “Stop the video”. During a spoken approval, “Stop” declines that action. Press **Stop** to end the session immediately, including when the AI hears you directly or speech recognition misses a word.
+**Correcting a scroll.** In English, “scroll down, no, scroll up” uses the corrected direction when recognized as one command. After a successful local scroll, “a tiny bit more” continues it for a smaller distance within 15 seconds. This follow-up never repeats a click.
+
+**Stopping by voice.** When Whisper turns your speech into text locally, say “Stop” or “Stop listening” on its own. Local recognition uses a short pause for “Stop listening” and a longer one for “Stop” so you can still say “Stop the video”. Gemini Live can also end listening on a standalone Stop transcript after the speech boundary. During a spoken approval, “Stop” declines that action. Press **Stop** to end the session immediately, including when the AI hears you directly or speech recognition misses a word.
 
 ### Rules
 

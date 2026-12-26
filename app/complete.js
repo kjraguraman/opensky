@@ -8,7 +8,15 @@ const { numberCommand } = require("./controls/numbers");
 function complete(text, shortcuts, language) {
   if (["show", "hide"].includes(numberCommand(text, false, language)))
     return true;
+  // Bare "stop" can continue with "the video". Only the explicit
+  // listening command can use the short local endpoint.
+  if (/^stop listening[.!?]*$/i.test(text.trim())) return true;
   const step = shortcuts.peek(text, language);
+  if (
+    step?.action === "window_action" &&
+    (step.target || /\bwindow$/.test(spoken(text)))
+  )
+    return true;
   if (
     ["scroll", "open", "new_tab", "close_tab", "copy_region"].includes(
       step?.action,

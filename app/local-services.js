@@ -239,7 +239,7 @@ const whisperTimeout = 30000;
 // Whisper normally encodes up to 30 seconds, even for a short command.
 // Keep the whole clip plus at least 512 positions of padding on slower
 // machines. Only shorten the bundled server's window for our mono PCM16.
-function speechWindow(audio) {
+function speechWindow(audio, shortEnglish = false) {
   if (
     audio.length <= 44 ||
     audio.toString("latin1", 0, 4) !== "RIFF" ||
@@ -254,7 +254,11 @@ function speechWindow(audio) {
   )
     return;
   // One position per 20 ms at 16 kHz.
-  const positions = Math.max(1024, Math.ceil((audio.length - 44) / 640) + 512);
+  const length = Math.ceil((audio.length - 44) / 640);
+  // Shorter contexts lost words on the spoken workflow fixture. Keep at
+  // least 746 positions of padding, even at the three-second boundary.
+  if (shortEnglish && length <= 150) return "896";
+  const positions = Math.max(1024, length + 512);
   if (positions < 1500) return String(positions);
 }
 // The languages this computer is set to, as Whisper names them.
@@ -292,7 +296,11 @@ async function transcribe(wav, request, signal, language, tr) {
     ? await ready("whisper", request, signal)
     : endpoint("whisper");
   const audio = Buffer.from(wav.split(",")[1], "base64");
-  const window = server?.inferenceMs >= 300 && speechWindow(audio);
+  const shortEnglish =
+    server?.shortEnglish && token === "en" && audio.length <= 96044;
+  const window =
+    (server?.inferenceMs >= 300 || shortEnglish) &&
+    speechWindow(audio, shortEnglish);
   async function read(spoken, report) {
     const form = new FormData();
     form.append(

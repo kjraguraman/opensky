@@ -1,3 +1,4 @@
+const { spatialMatch } = require("./spatial");
 const { randomBytes } = require("node:crypto");
 // The area around a click used for both visual comparison and deciding
 // when to finish a slow approach without hovering over the target first.
@@ -227,15 +228,18 @@ function pointTarget(text, language = "auto", limit = 96) {
 function findLabel(items, { label, button }) {
   const query = label.toLowerCase().trim();
   const shortName = button?.toLowerCase();
-  const matches = items.filter(({ name, role }) => {
-    const fullName = name.toLowerCase();
-    if (shortName)
-      return (
-        role === "button" && (fullName === shortName || fullName === query)
-      );
-    return fullName === query || fullName + " " + role === query;
-  });
-  return only(matches);
+  const lookup = (text) =>
+    items.filter(({ name, role }) => {
+      const fullName = name.toLowerCase();
+      if (shortName)
+        return (
+          role === "button" && (fullName === shortName || fullName === query)
+        );
+      return fullName === text || fullName + " " + role === text;
+    });
+  const matches = lookup(query);
+  if (matches.length || shortName) return only(matches);
+  return spatialMatch(query, lookup);
 }
 module.exports = {
   clickPatch,

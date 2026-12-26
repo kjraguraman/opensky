@@ -395,6 +395,7 @@ const processAliases = {
   notepad: ["notepad"],
   notes: ["notepad"],
   calculator: ["calculatorapp", "calc"],
+  paint: ["mspaint"],
   terminal: ["windowsterminal"],
   settings: ["systemsettings"],
   whatsapp: ["whatsapp.root", "whatsapp"],
@@ -845,6 +846,18 @@ function runningAppNames(processes = []) {
   return [...names].sort((a, b) => a.localeCompare(b));
 }
 
+// Only exact process names and known aliases can verify an OS handoff.
+function launchedInFront(query, id) {
+  if (!id || !isValidQuery(query)) return false;
+  const name = collapseName(query);
+  const processName = id.toLowerCase().replace(/\.exe$/, "");
+  return (
+    !!name &&
+    (collapseName(processName) === name ||
+      (Object.hasOwn(processAliases, name) &&
+        processAliases[name].includes(processName)))
+  );
+}
 function matchRunningWindows(query, processes = []) {
   if (!isValidQuery(query)) return { matches: [], protected: false };
   let cleaned = spaceName(query);
@@ -976,6 +989,7 @@ module.exports = {
   isValidQuery,
   listRunningWindows,
   runningAppNames,
+  launchedInFront,
   matchRunningWindows,
   closeButtonPoint,
   titleBarButtonPoint,

@@ -134,7 +134,9 @@ class Speech {
   }
   startPartial() {
     if (!this.onPartial || this.parts.length < 12) return;
-    // The work under way waits for this one, so it's worth the time anywhere.
+    // Work is held while speech is unclear. Don't put a speculative read
+    // ahead of Stop on a local server slower than the preview interval.
+    if (this.undecided && !canPreviewSpeech(previewBlocks * 20)) return;
     if (
       !this.undecided &&
       (this.skipPreviews || this.parts.length > 150 || !this.quick)

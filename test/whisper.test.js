@@ -406,7 +406,7 @@ test("a slow warm-up helps the first short command without trimming a word", asy
   await speak(2, 90);
   usePackagedWhisper(null);
   await speak(2, 90);
-  assert.deepEqual(sizes, ["1024", "1112", null, null, null]);
+  assert.deepEqual(sizes, ["896", "1112", null, "896", null]);
 });
 
 test("a timeout changes only the next request on the same server and never resends audio", async (t) => {

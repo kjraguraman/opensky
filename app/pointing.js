@@ -1,3 +1,4 @@
+const { spatialMatch, directionOf } = require("./controls/spatial");
 const { Worker } = require("node:worker_threads");
 
 const READ_TIMEOUT = 700;
@@ -16,6 +17,10 @@ function matchLabel(words, target, width, height) {
   const names = [full, full.replace(/ (?:button|tab|link)$/, "")];
   if (names[1].length < 2 || /[^\x00-\x7f]/.test(target)) return null;
   const matches = [];
+  const labels = [];
+  const base = directionOf(full)?.[2];
+  const short = base?.replace(/ (?:button|tab|link)$/, "");
+  const candidates = short?.length >= 2 ? [base, short] : [];
   let line = [];
   for (const word of words) {
     const text = clean(word.text);
@@ -27,8 +32,9 @@ function matchLabel(words, target, width, height) {
       /^(?:ii|ll|il|li|1)$/.test(line[0].text)
     )
       line.shift();
+    const name = line.map((w) => w.text).join(" ");
     if (
-      names.includes(line.map((w) => w.text).join(" ")) &&
+      (names.includes(name) || candidates.includes(name)) &&
       line.every((w) => w.confidence >= 0.78)
     ) {
       const rects = line.map((w) => w.rect);
@@ -41,11 +47,15 @@ function matchLabel(words, target, width, height) {
             Math.max(...rects.map((r) => r.bottom)))) /
           height,
       );
-      if (x >= 0 && x <= 1000 && y >= 0 && y <= 1000) matches.push({ x, y });
+      if (x >= 0 && x <= 1000 && y >= 0 && y <= 1000) {
+        if (names.includes(name)) matches.push({ x, y });
+        if (candidates.includes(name)) labels.push({ x, y });
+      }
     }
     line = [];
   }
-  return matches.length === 1 ? matches[0] : null;
+  if (matches.length) return matches.length === 1 ? matches[0] : null;
+  return spatialMatch(full, () => labels);
 }
 
 function decodeFrame(frame) {
