@@ -56,14 +56,12 @@ Every action should feel **fast**, **visual** (visible blue pointer gliding to a
 ## 3. Committed Status
 
 - **Base upstream commit:** `f6379f9` (*Update Windows open-instructions test for installed apps*, Opensky `0.9.16`).
-- **Latest fork work** (committed to `origin/main`):
-  `AGENTS.md`, `LOCAL_FORK.md`, `app/commands.js`, `app/complete.js`, `app/controls/guard.js`, `app/controls/platform.js`, `app/controls/windows-helper.cs`, `app/controls/windows.js`, `app/gemini-wire.js`, `app/gemini.js`, `app/main.js`, `app/overlay.js`, `app/realtime.js`, `app/shortcuts.js`, `app/windows-apps.js`, `app/workflow-learning.js`, `test/control-guard.test.js`, `test/gemini.test.js`, `test/shortcuts.test.js`, `test/subscription.test.js`, `test/windows-apps.test.js`, `test/windows-handover.test.js`.
-- **Verification baseline:**
+- **Latest fork commit on `origin/main`:** updated after `6fcb2a6` to unify unpinned Windows app launches onto `visualStart()` / `launchFromStart()` (removing the blind `driver.press("enter")` Start Search fallback).
+- **Previous fork commits:** `6fcb2a6` (*Merge Phases 1-5 Skydive architecture, speed, recovery, voice, and Start Menu updates*), `ac5d553` (*Add Skydive-style visual Windows actions, fast-path, safety guards, and agent handoff docs*).
+- **Verification baseline (in `D:\My Project\Test\opensky`):**
   - `app/controls/windows-helper.cs`: `CS_COMPILE_OK`
   - Prettier: clean across all repo files
-  - Full `npm.cmd run check`: `1627/1628` passed (`9` skipped; sole failure `test/windows-pixels.test.js` fixed and re-run `3/3` passed)
-  - Fast-path suite (`test/gemini.test.js`, `test/windows-apps.test.js`, `test/windows-handover.test.js`, `test/windows-pixels.test.js`): `222/222` passed (`2` skipped)
-  - Terminal guard + doc links (`test/design.test.js`, `test/windows-apps.test.js`, `test/windows-handover.test.js`): `163/163` passed
+  - Full `npm.cmd run check`: **`1654 / 1654` passed, `0` failed, `9` skipped** (8.9 s)
   - Pre-existing unrelated issue: `scripts/smoke.js:438` (`126 !== 127`) 1 px DPI scroll-rounding assertion on Windows.
 
 ## 4. Measured Live Timings (this PC: 1920×1080, 125% DPI = 120)
@@ -78,15 +76,14 @@ Every action should feel **fast**, **visual** (visible blue pointer gliding to a
 
 ## 5. Open Issues & Next Steps
 
-1. **`"open vscode"` reported opening instantly without visible cursor movement:**
-   - Standalone tests prove `taskbarButton("vscode")`, overlay bounds, z-order above `Shell_TrayWnd`, and Web Animations API ACK all work.
-   - Next step on next live run: capture the `[opensky] open req=vscode ...` and `[opensky] visual=pointer ...` console lines from `npm.cmd start` to verify which branch actually ran (`taskbar_click`, `focused_existing`, or `direct_launch`) or whether `setContentProtection(true)` interacts with the user's GPU driver over the taskbar.
-2. **Live test the Gemini Live local fast-path** (`160–220 ms` debounce) on `"minimize window"`, `"minimise brave browser"`, `"maximize window"`, `"open new tab"`, `"close first tab"`, `"open vscode"`.
-3. **Live test `"close brave browser"`** to confirm it never closes `WindowsTerminal` / `cmd` (even when Brave is already closed).
-4. **Live test phonetic voice matching** for uncommon usernames/emails/app names on screen.
-5. **Commit & push** once the user approves (excluding the 4 stray root untracked files).
+1. **`"open vscode"` reported opening instantly without visible cursor movement:** Capture the `[opensky] open req=vscode ...` and `[opensky] visual=pointer ...` console lines from `npm.cmd start` during a live run to verify which branch ran (`taskbar_click`, `focused_existing`, or `direct_launch`) or whether `setContentProtection(true)` affects overlay visibility over the taskbar on this GPU.
+2. **Live microphone tests** on the latest `origin/main`: `"open calendar"`, `"open paint"`, `"open vscode"`, `"minimize window"`, `"minimise brave browser"`, `"close brave browser"` (must never close `WindowsTerminal`/`cmd`), `"open new tab"`, `"close first tab"`, and phonetic matching for uncommon names on screen.
+3. **Keep `docs/live-desktop-architecture.md` and `LOCAL_FORK.md` in sync** after each task.
 
 ## 6. Change Log (newest first)
+
+- **2026-12-26:** Unified all unpinned Windows app launches in `app/main.js` onto `visualStart()` / `launchFromStart()` (removed the blind `driver.press("enter")` Start Search fallback), expanded `startSearchNames`, and added a generic Start Menu regression test in `test/start-menu.test.js`. Verified Prettier clean and full `npm.cmd run check`: **`1654 / 1654` passed, `0` failed, `9` skipped**.
+- **2026-12-26 (commit `6fcb2a6`):** Pushed Codex's Phase 1–5 + Start Menu updates from `C:\Users\kjrag\OneDrive\Documents\ChatGPT\My OpenSky\opensky` to `origin/main` and fast-forward pulled into `D:\My Project\Test\opensky`. Verified `CS_COMPILE_OK`, Prettier clean, and full `npm.cmd run check`: **`1653 / 1653` passed, `0` failed, `9` skipped**.
 
 - Phases 4 and 5 in the My OpenSky checkout. Added Windows speech synthesis and real-time replay, corrected scroll phrasing, faster explicit speech endpoints, Gemini Live Stop handling and packaged Whisper tuning. Verified upstream 0.9.16 voice files are local under ignored vendor/whisper/win-x64. 16/16 real-time replay cases, 20/20 isolated Electron scenarios, both server builds and 1,649 automated tests passed with nine skips. See [reproduction and scope](docs/live-desktop-architecture.md). Personal microphone, live provider and cross-app tests remain open.
 

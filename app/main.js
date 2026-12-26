@@ -2926,6 +2926,12 @@ const startSearchNames = {
   calculator: "Calculator",
   notes: "Notepad",
   textedit: "Notepad",
+  paint: "Paint",
+  chrome: "Google Chrome",
+  edge: "Microsoft Edge",
+  vscode: "Visual Studio Code",
+  terminal: "Terminal",
+  brave: "Brave",
 };
 async function openProgram(name, signal = guard.signal) {
   if (folders.includes(name)) {
@@ -3055,7 +3061,8 @@ async function openProgram(name, signal = guard.signal) {
             " is already running, but Windows did not bring it to the front.",
         );
       }
-      // 3. Not running and not pinned: visually click Search/Start and type verified app name.
+      // 3. Not running and not pinned: visually open Start, type the exact app
+      // name, and click only a verified UIA Start result (no blind Enter).
       const installed = findWindowsApp(name);
       if (
         installed?.kind === "packaged" &&
@@ -3074,51 +3081,19 @@ async function openProgram(name, signal = guard.signal) {
             ? name
             : null);
       if (displayName && !/^[\\/:]|https?:/i.test(displayName)) {
-        let startHit = null;
+        let hasStart = null;
         try {
-          startHit =
-            (await guard.access.run("taskbarButton", {
-              query: "__search__",
-            })) ||
-            (await guard.access.run("taskbarButton", { query: "__start__" }));
+          hasStart = await guard.access.run("taskbarButton", {
+            query: "__start__",
+          });
         } catch {
-          // Fall through to native launch below.
+          // No accessible Start button (e.g. headless/mocked environment).
         }
         signal?.throwIfAborted();
-        if (startHit) {
-          const beforeSearch = foregroundWindowInfo();
-          await clickScreenPoint({ x: startHit.x, y: startHit.y }, signal);
-          let searchPid = null;
-          for (let i = 0; i < 12; i++) {
-            await delay(50);
-            signal?.throwIfAborted();
-            const now = foregroundWindowInfo();
-            if (
-              now?.Id &&
-              now.Id !== process.pid &&
-              (!beforeSearch?.Id || now.Id !== beforeSearch.Id)
-            ) {
-              searchPid = now.Id;
-              break;
-            }
-          }
-          if (searchPid && !driver.typing?.()) {
-            await driver.type(displayName);
-            await delay(360);
-            signal?.throwIfAborted();
-            const afterType = foregroundWindowInfo();
-            if (!driver.typing?.() && afterType?.Id === searchPid) {
-              await driver.press("enter");
-              traceAction(
-                "open",
-                displayName,
-                started,
-                "start_menu_visual",
-                "UIA",
-              );
-              return;
-            }
-          }
+        if (hasStart) {
+          await visualStart(displayName, signal);
+          traceAction("open", displayName, started, "start_menu_visual", "UIA");
+          return;
         }
       }
       console.log(

@@ -26,6 +26,11 @@ test("visible Start and verified app result are both clicked", async () => {
   await launchFromStart("Calendar", spec);
   assert.deepEqual(events, [1, "Calendar", 2]);
 });
+test("generic unpinned Windows app names launch via verified Start result without pressing Enter", async () => {
+  const { spec, events } = fixture();
+  await launchFromStart("Paint", spec);
+  assert.deepEqual(events, [1, "Paint", 2]);
+});
 test("wrong foreground, no app, moved result or cancellation never clicks a search guess", async () => {
   for (const mode of ["focus", "missing", "moved", "cancel"]) {
     const { spec, events, controller } = fixture();
